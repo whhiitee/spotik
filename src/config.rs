@@ -67,6 +67,7 @@ pub struct AppPaths {
     pub config_file: PathBuf,
     pub covers_dir: PathBuf,
     pub lyrics_dir: PathBuf,
+    pub librespot_cache_dir: PathBuf,
     pub local_index_file: PathBuf,
 }
 
@@ -78,12 +79,14 @@ impl AppPaths {
         let cache_dir = proj.cache_dir().to_path_buf();
         let covers_dir = cache_dir.join("covers");
         let lyrics_dir = cache_dir.join("lyrics");
+        let librespot_cache_dir = cache_dir.join("librespot");
         let config_file = config_dir.join("config.toml");
         let local_index_file = cache_dir.join("local_library.json");
 
         std::fs::create_dir_all(&config_dir)?;
         std::fs::create_dir_all(&covers_dir)?;
         std::fs::create_dir_all(&lyrics_dir)?;
+        std::fs::create_dir_all(&librespot_cache_dir)?;
 
         Ok(Self {
             config_dir,
@@ -91,6 +94,7 @@ impl AppPaths {
             config_file,
             covers_dir,
             lyrics_dir,
+            librespot_cache_dir,
             local_index_file,
         })
     }

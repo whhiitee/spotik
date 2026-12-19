@@ -1,8 +1,13 @@
 #[cfg(feature = "librespot")]
 use anyhow::{Context, Result};
 #[cfg(feature = "librespot")]
+use librespot_connect::{ConnectConfig, Spirc};
+#[cfg(feature = "librespot")]
 use librespot_core::{
-    Session, SpotifyUri, authentication::Credentials, config::SessionConfig,
+    Session, SpotifyUri,
+    authentication::Credentials,
+    cache::Cache,
+    config::{DeviceType, SessionConfig},
 };
 #[cfg(feature = "librespot")]
 use librespot_playback::{
@@ -11,6 +16,8 @@ use librespot_playback::{
     mixer::{self, Mixer, MixerConfig},
     player::{Player, PlayerEvent},
 };
+#[cfg(feature = "librespot")]
+use std::path::PathBuf;
 #[cfg(feature = "librespot")]
 use std::sync::Arc;
 #[cfg(feature = "librespot")]
@@ -31,34 +38,50 @@ pub enum LibrespotEvent {
 #[cfg(feature = "librespot")]
 pub struct EmbeddedSpotifyPlayer {
     _session: Session,
+    spirc: Spirc,
     player: Arc<Player>,
     mixer: Arc<dyn Mixer>,
 }
 
 #[cfg(feature = "librespot")]
 impl EmbeddedSpotifyPlayer {
-    /// Connects to Spotify's streaming backend using an OAuth access token with `streaming` scope.
+    /// Connects to Spotify's streaming servers, caches credentials on disk, and registers
+    /// **"Spotik"** as a Spotify Connect device via `Spirc` (visible in official Spotify app).
     pub async fn connect(
         access_token: String,
         quality: AudioQuality,
         volume: f32,
         muted: bool,
         proxy_url: Option<String>,
+        cache_dir: PathBuf,
         event_tx: mpsc::UnboundedSender<LibrespotEvent>,
     ) -> Result<Self> {
+        let creds_dir = cache_dir.join("creds");
+        let vol_dir = cache_dir.join("vol");
+        let audio_dir = cache_dir.join("audio");
+        let _ = std::fs::create_dir_all(&creds_dir);
+        let _ = std::fs::create_dir_all(&vol_dir);
+        let _ = std::fs::create_dir_all(&audio_dir);
+
+        let cache = Cache::new(
+            Some(creds_dir),
+            Some(vol_dir),
+            Some(audio_dir),
+            Some(256 * 1024 * 1024),
+        )
+        .map_err(|e| anyhow::anyhow!("Ошибка кэша librespot: {e}"))?;
+
         let mut session_config = SessionConfig::default();
         if let Some(proxy_str) = proxy_url.filter(|s| !s.trim().is_empty()) {
             if let Ok(parsed) = url::Url::parse(proxy_str.trim()) {
                 session_config.proxy = Some(parsed);
             }
         }
-        let session = Session::new(session_config, None);
-        let credentials = Credentials::with_access_token(access_token);
 
-        session
-            .connect(credentials, true)
-            .await
-            .context("Не удалось подключиться к аудио-серверам Spotify")?;
+        let session = Session::new(session_config, Some(cache.clone()));
+        let credentials = cache
+            .credentials()
+            .unwrap_or_else(|| Credentials::with_access_token(access_token));
 
         let bitrate = match quality {
             AudioQuality::Low => Bitrate::Bitrate96,
@@ -91,6 +114,31 @@ impl EmbeddedSpotifyPlayer {
             move || backend(None, AudioFormat::default()),
         );
 
+        let connect_config = ConnectConfig {
+            name: "Spotik".to_string(),
+            device_type: DeviceType::Computer,
+            is_group: false,
+            initial_volume: initial_vol,
+            disable_volume: false,
+            volume_steps: 64,
+            ..Default::default()
+        };
+
+        // Registers "Spotik" directly in Spotify Connect so it can be selected in the official app!
+        let (spirc, spirc_task) = Spirc::new(
+            connect_config,
+            session.clone(),
+            credentials,
+            Arc::clone(&player),
+            Arc::clone(&mixer),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("librespot connect: {e}"))?;
+
+        tokio::spawn(async move {
+            let _ = spirc_task.await;
+        });
+
         let mut events = player.get_player_event_channel();
         let tx = event_tx.clone();
         tokio::spawn(async move {
@@ -114,7 +162,7 @@ impl EmbeddedSpotifyPlayer {
                     }
                     PlayerEvent::Unavailable { track_id, .. } => {
                         let _ = tx.send(LibrespotEvent::Error(format!(
-                            "Трек недоступен для воспроизведения ({track_id})"
+                            "Трек недоступен ({track_id})"
                         )));
                     }
                     _ => {}
@@ -122,10 +170,12 @@ impl EmbeddedSpotifyPlayer {
             }
         });
 
+        let _ = spirc.activate();
         let _ = event_tx.send(LibrespotEvent::Ready);
 
         Ok(Self {
             _session: session,
+            spirc,
             player,
             mixer,
         })
@@ -134,6 +184,7 @@ impl EmbeddedSpotifyPlayer {
     pub fn play_uri(&self, uri: &str, position_ms: u32) -> Result<()> {
         let parsed = SpotifyUri::from_uri(uri)
             .map_err(|e| anyhow::anyhow!("Некорректный Spotify URI '{uri}': {e:?}"))?;
+        let _ = self.spirc.activate();
         self.player.load(parsed, true, position_ms);
         Ok(())
     }
@@ -161,5 +212,9 @@ impl EmbeddedSpotifyPlayer {
             (volume.clamp(0.0, 1.0) * 65535.0).round() as u16
         };
         self.mixer.set_volume(raw);
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.spirc.shutdown();
     }
 }

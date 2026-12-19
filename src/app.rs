@@ -111,6 +111,8 @@ pub struct SpotikApp {
     embedded_connecting: bool,
     #[cfg(feature = "librespot")]
     embedded_active: bool,
+    #[cfg(feature = "librespot")]
+    embedded_last_error: Option<String>,
     smtc: SmtcBridge,
     smtc_initialized: bool,
 
@@ -204,6 +206,8 @@ impl SpotikApp {
             embedded_connecting: false,
             #[cfg(feature = "librespot")]
             embedded_active: false,
+            #[cfg(feature = "librespot")]
+            embedded_last_error: None,
             smtc: SmtcBridge::new(false, None),
             smtc_initialized: false,
             queue: Vec::new(),
@@ -339,10 +343,11 @@ impl SpotikApp {
         #[cfg(feature = "librespot")]
         {
             if let Some(p) = self.embedded_spotify.take() {
-                p.stop();
+                p.shutdown();
             }
             self.embedded_connecting = false;
             self.embedded_active = false;
+            self.embedded_last_error = None;
         }
         if self.spotify_api.is_some() {
             if let Some(tokens) = load_tokens_secure() {
@@ -455,10 +460,11 @@ impl SpotikApp {
         #[cfg(feature = "librespot")]
         {
             if let Some(p) = self.embedded_spotify.take() {
-                p.stop();
+                p.shutdown();
             }
             self.embedded_connecting = false;
             self.embedded_active = false;
+            self.embedded_last_error = None;
         }
         self.show_toast("Отключено от Spotify.", false);
     }
@@ -476,6 +482,8 @@ impl SpotikApp {
         let volume = self.config.volume;
         let muted = self.config.muted;
         let proxy_url = effective_proxy_url(&self.config.proxy_url);
+        let cache_dir = self.paths.librespot_cache_dir.clone();
+        self.embedded_last_error = None;
         let tx = self.event_tx.clone();
         let (ls_tx, mut ls_rx) = mpsc::unbounded_channel();
 
@@ -490,7 +498,7 @@ impl SpotikApp {
             match api.current_access_token().await {
                 Ok(token) => {
                     match EmbeddedSpotifyPlayer::connect(
-                        token, quality, volume, muted, proxy_url, ls_tx,
+                        token, quality, volume, muted, proxy_url, cache_dir, ls_tx,
                     )
                     .await
                     {
@@ -1211,13 +1219,18 @@ impl SpotikApp {
                 #[cfg(feature = "librespot")]
                 AppEvent::LibrespotReady(player) => {
                     self.embedded_connecting = false;
+                    self.embedded_last_error = None;
                     self.embedded_spotify = Some(player);
-                    self.show_toast("Встроенный плеер Spotik готов (без Spotify)!", false);
+                    self.show_toast(
+                        "Устройство «Spotik» готово и отображается в Spotify Connect!",
+                        false,
+                    );
                 }
                 #[cfg(feature = "librespot")]
                 AppEvent::LibrespotFailed(err) => {
                     self.embedded_connecting = false;
-                    self.show_toast(format!("Встроенный плеер недоступен: {err}"), true);
+                    self.embedded_last_error = Some(err.clone());
+                    self.show_toast(format!("Встроенный плеер: {err}"), true);
                 }
                 #[cfg(feature = "librespot")]
                 AppEvent::LibrespotEvent(ev) => match ev {
@@ -2312,6 +2325,53 @@ impl SpotikApp {
                     }
                 });
 
+                ui.add_space(12.0);
+
+                // Embedded Spotify Connect receiver status card
+                #[cfg(feature = "librespot")]
+                section_card(ui, "Встроенный плеер (Spotify Connect)", |ui| {
+                    let (status_text, status_color) = if self.embedded_spotify.is_some() {
+                        (
+                            "Активен — устройство «Spotik» видно в обычном Spotify (ПК и телефон).",
+                            self.accent,
+                        )
+                    } else if self.embedded_connecting {
+                        (
+                            "Подключение устройства «Spotik» к Spotify Connect…",
+                            PALETTE.text_secondary,
+                        )
+                    } else if let Some(ref err) = self.embedded_last_error {
+                        (err.as_str(), PALETTE.danger)
+                    } else {
+                        ("Не подключён (войди в аккаунт Spotify выше).", PALETTE.text_muted)
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(status_text)
+                                .size(12.0)
+                                .color(status_color),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                self.spotify_api.is_some() && !self.embedded_connecting,
+                                egui::Button::new("Переподключить «Spotik»"),
+                            )
+                            .clicked()
+                        {
+                            if let Some(p) = self.embedded_spotify.take() {
+                                p.shutdown();
+                            }
+                            self.embedded_active = false;
+                            self.connect_embedded_spotify();
+                        }
+                    });
+                });
+
+                #[cfg(feature = "librespot")]
                 ui.add_space(12.0);
 
                 // Network & Proxy
