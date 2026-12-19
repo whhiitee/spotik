@@ -32,7 +32,10 @@ use crate::theme::{
 };
 use crate::ui::icons::{Icon, draw_icon, icon_button, placeholder_art};
 use crate::ui::track_table::{TrackAction, show_track_table};
-use crate::updater::{APP_VERSION, UpdateInfo, check_for_update, download_update, launch_installer};
+use crate::updater::{
+    APP_VERSION, UpdateInfo, UpdateProgress, build_http_client, check_for_update,
+    download_update, effective_proxy_url, launch_installer,
+};
 
 enum AppEvent {
     SpotifyConnected {
@@ -68,6 +71,7 @@ enum AppEvent {
         manual: bool,
         result: Result<Option<UpdateInfo>, String>,
     },
+    UpdateProgress(UpdateProgress),
     UpdateDownloaded(Result<PathBuf, String>),
     #[cfg(feature = "librespot")]
     LibrespotReady(EmbeddedSpotifyPlayer),
@@ -157,6 +161,7 @@ pub struct SpotikApp {
     available_update: Option<UpdateInfo>,
     update_checking: bool,
     update_downloading: bool,
+    update_progress: Option<UpdateProgress>,
     update_banner_dismissed: bool,
 
     // UI state
@@ -172,10 +177,7 @@ pub struct SpotikApp {
 impl SpotikApp {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: Arc<Runtime>, paths: AppPaths) -> Self {
         let config = paths.load_config();
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+        let http = build_http_client(&config.proxy_url, 20);
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let local_audio =
@@ -240,6 +242,7 @@ impl SpotikApp {
             available_update: None,
             update_checking: false,
             update_downloading: false,
+            update_progress: None,
             update_banner_dismissed: false,
             view: AppView::Home,
             sort_col: SortColumn::Default,
@@ -330,16 +333,49 @@ impl SpotikApp {
         });
     }
 
+    fn apply_proxy_settings(&mut self) {
+        self.config_dirty = true;
+        self.http = build_http_client(&self.config.proxy_url, 20);
+        #[cfg(feature = "librespot")]
+        {
+            if let Some(p) = self.embedded_spotify.take() {
+                p.stop();
+            }
+            self.embedded_connecting = false;
+            self.embedded_active = false;
+        }
+        if self.spotify_api.is_some() {
+            if let Some(tokens) = load_tokens_secure() {
+                self.connect_with_tokens(tokens);
+            }
+        }
+        let msg = if effective_proxy_url(&self.config.proxy_url).is_some() {
+            "Прокси применён ко всем запросам и обновлениям."
+        } else {
+            "Прокси отключён (прямое подключение / системный прокси)."
+        };
+        self.show_toast(msg, false);
+    }
+
     fn install_available_update(&mut self, info: UpdateInfo) {
         if self.update_downloading {
             return;
         }
         self.update_downloading = true;
-        self.show_toast(format!("Скачиваю Spotik {}...", info.version), false);
-        let http = self.http.clone();
+        self.update_progress = Some(UpdateProgress::Connecting);
+        let configured_proxy = self.config.proxy_url.clone();
         let tx = self.event_tx.clone();
+        let (prog_tx, mut prog_rx) = mpsc::unbounded_channel();
+
+        let fwd_tx = self.event_tx.clone();
         self.rt.spawn(async move {
-            let result = download_update(&http, &info)
+            while let Some(p) = prog_rx.recv().await {
+                let _ = fwd_tx.send(AppEvent::UpdateProgress(p));
+            }
+        });
+
+        self.rt.spawn(async move {
+            let result = download_update(&configured_proxy, &info, prog_tx)
                 .await
                 .map_err(|e| e.to_string());
             let _ = tx.send(AppEvent::UpdateDownloaded(result));
@@ -439,6 +475,7 @@ impl SpotikApp {
         let quality = self.config.audio_quality;
         let volume = self.config.volume;
         let muted = self.config.muted;
+        let proxy_url = effective_proxy_url(&self.config.proxy_url);
         let tx = self.event_tx.clone();
         let (ls_tx, mut ls_rx) = mpsc::unbounded_channel();
 
@@ -452,7 +489,10 @@ impl SpotikApp {
         self.rt.spawn(async move {
             match api.current_access_token().await {
                 Ok(token) => {
-                    match EmbeddedSpotifyPlayer::connect(token, quality, volume, muted, ls_tx).await
+                    match EmbeddedSpotifyPlayer::connect(
+                        token, quality, volume, muted, proxy_url, ls_tx,
+                    )
+                    .await
                     {
                         Ok(player) => {
                             let _ = tx.send(AppEvent::LibrespotReady(player));
@@ -1146,17 +1186,24 @@ impl SpotikApp {
                         }
                     }
                 }
+                AppEvent::UpdateProgress(p) => {
+                    self.update_progress = Some(p);
+                }
                 AppEvent::UpdateDownloaded(res) => {
-                    self.update_downloading = false;
                     match res {
                         Ok(path) => {
+                            self.update_progress = Some(UpdateProgress::Installing);
                             if let Err(e) = launch_installer(&path) {
+                                self.update_downloading = false;
+                                self.update_progress = None;
                                 self.show_toast(format!("Failed to start installer: {e}"), true);
                             } else {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                         }
                         Err(err) => {
+                            self.update_downloading = false;
+                            self.update_progress = None;
                             self.show_toast(format!("Update download failed: {err}"), true);
                         }
                     }
@@ -2267,6 +2314,54 @@ impl SpotikApp {
 
                 ui.add_space(12.0);
 
+                // Network & Proxy
+                section_card(ui, "Сеть и прокси", |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Необязательно. Используется для Spotify API, встроенного плеера, текстов, обложек и обновлений (HTTP / HTTPS / SOCKS5).",
+                        )
+                        .size(11.5)
+                        .color(PALETTE.text_secondary),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Прокси:");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.config.proxy_url)
+                                    .password(false)
+                                    .desired_width(300.0)
+                                    .hint_text("http://логин:пароль@ip:порт или socks5://..."),
+                            )
+                            .changed()
+                        {
+                            self.config_dirty = true;
+                        }
+                        if ui.button("Применить").clicked() {
+                            self.apply_proxy_settings();
+                        }
+                        if !self.config.proxy_url.is_empty() && ui.button("Сброс").clicked() {
+                            self.config.proxy_url.clear();
+                            self.apply_proxy_settings();
+                        }
+                    });
+                    if let Some(active) = effective_proxy_url(&self.config.proxy_url) {
+                        let masked = if let Some(at_idx) = active.find('@') {
+                            let scheme_end = active.find("://").map(|i| i + 3).unwrap_or(0);
+                            format!("{}***:***{}", &active[..scheme_end], &active[at_idx..])
+                        } else {
+                            active
+                        };
+                        ui.label(
+                            RichText::new(format!("Активен прокси: {masked}"))
+                                .size(11.0)
+                                .color(self.accent),
+                        );
+                    }
+                });
+
+                ui.add_space(12.0);
+
                 // Cache & Storage
                 section_card(ui, "Кэш и хранилище", |ui| {
                     let cache_mb = self.paths.cache_size_bytes() as f64 / (1024.0 * 1024.0);
@@ -2951,6 +3046,134 @@ impl SpotikApp {
                 });
         }
 
+        // Animated Update Progress Overlay
+        if self.update_downloading {
+            let t = ctx.input(|i| i.time) as f32;
+            let version = self
+                .available_update
+                .as_ref()
+                .map(|u| u.tag_name.as_str())
+                .unwrap_or("новой версии");
+
+            // Subtle dark backdrop
+            let screen_rect = ctx.content_rect();
+            egui::Area::new(egui::Id::unique("update_backdrop"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen_rect.min)
+                .show(ctx, |ui| {
+                    ui.painter().rect_filled(
+                        screen_rect,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(6, 6, 8, 175),
+                    );
+                });
+
+            egui::Window::new("Обновление Spotik")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .order(egui::Order::Tooltip)
+                .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .fixed_size(vec2(360.0, 150.0))
+                .show(ctx, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(10.0);
+
+                        // Smooth rotating ring spinner
+                        let (sp_rect, _) =
+                            ui.allocate_exact_size(vec2(42.0, 42.0), Sense::hover());
+                        let center = sp_rect.center();
+                        let radius = 16.0;
+                        ui.painter().circle_stroke(
+                            center,
+                            radius,
+                            Stroke::new(3.0, PALETTE.bg_hover),
+                        );
+                        let start_angle = t * 5.2;
+                        let sweep = 1.9_f32;
+                        let segs = 24;
+                        let pts: Vec<egui::Pos2> = (0..=segs)
+                            .map(|k| {
+                                let a = start_angle + sweep * (k as f32 / segs as f32);
+                                pos2(center.x + a.cos() * radius, center.y + a.sin() * radius)
+                            })
+                            .collect();
+                        ui.painter()
+                            .add(egui::Shape::line(pts, Stroke::new(3.2, self.accent)));
+
+                        ui.add_space(10.0);
+                        ui.label(
+                            RichText::new(format!("Обновление до {version}"))
+                                .size(15.5)
+                                .strong()
+                                .color(PALETTE.text_primary),
+                        );
+                        ui.add_space(4.0);
+
+                        let (status_text, frac) = match &self.update_progress {
+                            Some(UpdateProgress::Connecting) | None => {
+                                ("Подключение к серверу…".to_string(), None)
+                            }
+                            Some(UpdateProgress::Downloading { downloaded, total }) => {
+                                let dl_mb = *downloaded as f64 / (1024.0 * 1024.0);
+                                if let Some(tot) = total.filter(|v| *v > 0) {
+                                    let tot_mb = tot as f64 / (1024.0 * 1024.0);
+                                    let f = (*downloaded as f32 / tot as f32).clamp(0.0, 1.0);
+                                    (
+                                        format!("Скачивание: {dl_mb:.1} / {tot_mb:.1} МБ ({:.0}%)", f * 100.0),
+                                        Some(f),
+                                    )
+                                } else {
+                                    (format!("Скачивание: {dl_mb:.1} МБ…"), None)
+                                }
+                            }
+                            Some(UpdateProgress::Verifying) => {
+                                ("Проверка контрольной суммы SHA-256…".to_string(), Some(1.0))
+                            }
+                            Some(UpdateProgress::Installing) => {
+                                ("Установка и перезапуск Spotik…".to_string(), Some(1.0))
+                            }
+                        };
+
+                        ui.label(
+                            RichText::new(status_text)
+                                .size(12.0)
+                                .color(PALETTE.text_secondary),
+                        );
+                        ui.add_space(8.0);
+
+                        // Animated progress bar
+                        let (bar_rect, _) =
+                            ui.allocate_exact_size(vec2(300.0, 6.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(bar_rect, 3.0, PALETTE.bg_hover);
+                        match frac {
+                            Some(f) => {
+                                let fill = Rect::from_min_max(
+                                    bar_rect.min,
+                                    pos2(
+                                        bar_rect.left() + bar_rect.width() * f,
+                                        bar_rect.bottom(),
+                                    ),
+                                );
+                                ui.painter().rect_filled(fill, 3.0, self.accent);
+                            }
+                            None => {
+                                let w = bar_rect.width() * 0.28;
+                                let phase = (t * 1.1).fract();
+                                let x0 = bar_rect.left() + (bar_rect.width() - w) * phase;
+                                let fill = Rect::from_min_size(
+                                    pos2(x0, bar_rect.top()),
+                                    vec2(w, bar_rect.height()),
+                                );
+                                ui.painter().rect_filled(fill, 3.0, self.accent);
+                            }
+                        }
+                        ui.add_space(8.0);
+                    });
+                });
+        }
+
         // Toast Notification (wide horizontal pill, never squeezed vertically)
         if let Some(ref toast) = self.toast {
             if Instant::now() >= toast.expires_at {
@@ -3115,7 +3338,9 @@ impl eframe::App for SpotikApp {
         }
 
         // Smart repaint scheduling for near-0% idle CPU on Windows 11.
-        if self.is_playing {
+        if self.update_downloading {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.is_playing {
             let interval = if self.config.show_visualizer && !self.using_remote_spotify {
                 66 // ~15 FPS smooth minimalist visualizer & seek bar
             } else {

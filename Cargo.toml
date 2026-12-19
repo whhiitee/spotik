@@ -1,6 +1,6 @@
 [package]
 name = "spotik"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "Minimalist, high-performance native Spotify & local music client for Windows 11"
 license = "MIT"
@@ -45,6 +45,7 @@ reqwest = { version = "0.13.5", default-features = false, features = [
     "charset",
     "http2",
     "system-proxy",
+    "socks",
     "gzip",
     "native-tls",
 ] }

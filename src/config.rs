@@ -24,6 +24,7 @@ pub struct AppConfig {
     pub max_cache_mb: u64,
     pub enable_smtc: bool,
     pub auto_check_updates: bool,
+    pub proxy_url: String,
     pub recent_track_keys: Vec<String>,
 }
 
@@ -52,6 +53,7 @@ impl Default for AppConfig {
             max_cache_mb: 512,
             enable_smtc: true,
             auto_check_updates: true,
+            proxy_url: String::new(),
             recent_track_keys: Vec::new(),
         }
     }

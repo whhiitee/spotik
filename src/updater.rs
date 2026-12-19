@@ -2,6 +2,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
+use tokio::sync::mpsc;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const RELEASES_LATEST_URL: &str = "https://api.github.com/repos/whhiitee/spotik/releases/latest";
@@ -17,6 +18,17 @@ pub struct UpdateInfo {
     pub checksums_url: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub enum UpdateProgress {
+    Connecting,
+    Downloading {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Verifying,
+    Installing,
+}
+
 #[derive(Debug, Deserialize)]
 struct GithubRelease {
     tag_name: String,
@@ -29,6 +41,44 @@ struct GithubRelease {
 struct GithubAsset {
     name: String,
     browser_download_url: String,
+}
+
+/// Resolves the effective proxy URL: explicit config value takes priority,
+/// otherwise falls back to `HTTPS_PROXY`, `HTTP_PROXY`, or `ALL_PROXY`.
+pub fn effective_proxy_url(configured: &str) -> Option<String> {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() {
+        return Some(trimmed.to_string());
+    }
+    for var in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"] {
+        if let Ok(val) = std::env::var(var) {
+            let v = val.trim();
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Builds a `reqwest::Client` honoring configured proxy, env vars, and Windows system proxy.
+pub fn build_http_client(configured_proxy: &str, timeout_secs: u64) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(timeout_secs));
+
+    if let Some(proxy_str) = effective_proxy_url(configured_proxy) {
+        match reqwest::Proxy::all(&proxy_str) {
+            Ok(proxy) => {
+                builder = builder.proxy(proxy);
+            }
+            Err(e) => {
+                tracing::warn!("Invalid proxy URL '{proxy_str}': {e}");
+            }
+        }
+    }
+
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
 /// Parses a semantic version string like `"v1.2.3"` or `"1.2.3-beta"` into `(major, minor, patch)`.
@@ -58,13 +108,13 @@ pub async fn check_for_update(client: &reqwest::Client) -> Result<Option<UpdateI
         .header("Cache-Control", "no-cache")
         .send()
         .await
-        .context("Failed to contact GitHub Releases")?;
+        .context("Не удалось связаться с GitHub Releases")?;
 
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
     if !resp.status().is_success() {
-        bail!("GitHub API returned HTTP {}", resp.status());
+        bail!("GitHub API вернул HTTP {}", resp.status());
     }
 
     let release: GithubRelease = resp.json().await?;
@@ -72,7 +122,6 @@ pub async fn check_for_update(client: &reqwest::Client) -> Result<Option<UpdateI
         return Ok(None);
     }
 
-    // Prefer the Inno Setup installer asset; fall back to portable exe.
     let asset = release
         .assets
         .iter()
@@ -105,46 +154,58 @@ pub async fn check_for_update(client: &reqwest::Client) -> Result<Option<UpdateI
     }))
 }
 
-/// Downloads the update installer to `%TEMP%`, verifies SHA-256 if available, and returns its path.
-pub async fn download_update(_client: &reqwest::Client, info: &UpdateInfo) -> Result<PathBuf> {
-    // Use a dedicated client with a generous download timeout so large installers
-    // never abort mid-stream due to the short API request timeout.
-    let dl_client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(20))
-        .timeout(std::time::Duration::from_secs(300))
-        .build()
-        .context("Failed to initialize download client")?;
+/// Downloads the update installer through the active proxy with real streaming progress,
+/// verifies SHA-256 against `SHA256SUMS.txt`, and writes it to `%TEMP%`.
+pub async fn download_update(
+    configured_proxy: &str,
+    info: &UpdateInfo,
+    progress_tx: mpsc::UnboundedSender<UpdateProgress>,
+) -> Result<PathBuf> {
+    let _ = progress_tx.send(UpdateProgress::Connecting);
+    let dl_client = build_http_client(configured_proxy, 300);
 
-    let bytes = dl_client
+    let mut resp = dl_client
         .get(&info.installer_url)
         .header("User-Agent", format!("Spotik/{APP_VERSION}"))
         .send()
         .await
-        .context("Failed to download update installer")?
-        .error_for_status()?
-        .bytes()
-        .await
-        .context("Download interrupted while reading installer body")?;
+        .context("Не удалось скачать установщик обновления")?
+        .error_for_status()?;
 
-    if bytes.is_empty() {
-        bail!("Downloaded update file is empty");
+    let total = resp.content_length();
+    let mut bytes = Vec::with_capacity(total.unwrap_or(1024 * 1024) as usize);
+    let mut downloaded: u64 = 0;
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .context("Загрузка прервана при чтении файла установщика")?
+    {
+        bytes.extend_from_slice(&chunk);
+        downloaded += chunk.len() as u64;
+        let _ = progress_tx.send(UpdateProgress::Downloading { downloaded, total });
     }
 
-    // Verify SHA-256 checksum when SHA256SUMS.txt is present in the release.
+    if bytes.is_empty() {
+        bail!("Скачанный файл обновления пуст");
+    }
+
+    let _ = progress_tx.send(UpdateProgress::Verifying);
+
     if let Some(ref sums_url) = info.checksums_url {
-        if let Ok(resp) = dl_client
+        if let Ok(sums_resp) = dl_client
             .get(sums_url)
             .header("User-Agent", format!("Spotik/{APP_VERSION}"))
             .send()
             .await
         {
-            if resp.status().is_success() {
-                if let Ok(sums_text) = resp.text().await {
+            if sums_resp.status().is_success() {
+                if let Ok(sums_text) = sums_resp.text().await {
                     if let Some(expected) = find_expected_sha256(&sums_text, &info.installer_name) {
                         let actual = hex_sha256(&bytes);
                         if !actual.eq_ignore_ascii_case(&expected) {
                             bail!(
-                                "SHA-256 mismatch for {}: expected {expected}, got {actual}",
+                                "Ошибка контрольной суммы SHA-256 для {}",
                                 info.installer_name
                             );
                         }
@@ -157,11 +218,13 @@ pub async fn download_update(_client: &reqwest::Client, info: &UpdateInfo) -> Re
     let out_path = std::env::temp_dir().join(&info.installer_name);
     tokio::fs::write(&out_path, &bytes)
         .await
-        .context("Failed to write update installer to temp directory")?;
+        .context("Не удалось сохранить установщик во временную папку")?;
+
+    let _ = progress_tx.send(UpdateProgress::Installing);
     Ok(out_path)
 }
 
-/// Launches the downloaded Inno Setup installer silently and restarts Spotik after upgrade.
+/// Launches the Inno Setup installer silently and guarantees Spotik restarts right after completion.
 #[cfg(windows)]
 pub fn launch_installer(path: &std::path::Path) -> Result<()> {
     let name = path
@@ -171,15 +234,32 @@ pub fn launch_installer(path: &std::path::Path) -> Result<()> {
         .to_ascii_lowercase();
 
     if name.contains("setup") {
-        std::process::Command::new(path)
+        let installer_escaped = path.to_string_lossy().replace('\'', "''");
+        let current_exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "%LOCALAPPDATA%\\Programs\\Spotik\\spotik.exe".to_string());
+        let exe_escaped = current_exe.replace('\'', "''");
+
+        // Detached helper waits for the current app to close, runs silent install, then relaunches Spotik.
+        let ps_script = format!(
+            "Start-Sleep -Milliseconds 700; \
+             $p = Start-Process -FilePath '{installer_escaped}' -ArgumentList '/VERYSILENT','/CLOSEAPPLICATIONS','/NORESTART' -Wait -PassThru; \
+             $target = '{exe_escaped}'; \
+             if (-not (Test-Path $target)) {{ $target = Join-Path $env:LOCALAPPDATA 'Programs\\Spotik\\spotik.exe' }}; \
+             if (Test-Path $target) {{ Start-Process -FilePath $target }}"
+        );
+
+        std::process::Command::new("powershell.exe")
             .args([
-                "/VERYSILENT",
-                "/CLOSEAPPLICATIONS",
-                "/RESTARTAPPLICATIONS",
-                "/NORESTART",
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &ps_script,
             ])
             .spawn()
-            .context("Failed to launch Spotik installer")?;
+            .context("Не удалось запустить установщик обновления")?;
     } else {
         let _ = open::that(path);
     }

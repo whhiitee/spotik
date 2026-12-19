@@ -43,9 +43,15 @@ impl EmbeddedSpotifyPlayer {
         quality: AudioQuality,
         volume: f32,
         muted: bool,
+        proxy_url: Option<String>,
         event_tx: mpsc::UnboundedSender<LibrespotEvent>,
     ) -> Result<Self> {
-        let session_config = SessionConfig::default();
+        let mut session_config = SessionConfig::default();
+        if let Some(proxy_str) = proxy_url.filter(|s| !s.trim().is_empty()) {
+            if let Ok(parsed) = url::Url::parse(proxy_str.trim()) {
+                session_config.proxy = Some(parsed);
+            }
+        }
         let session = Session::new(session_config, None);
         let credentials = Credentials::with_access_token(access_token);
 
