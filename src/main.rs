@@ -31,11 +31,17 @@ fn main() -> Result<()> {
             .build()?,
     );
 
+    let icon = load_app_icon();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Spotik")
+        .with_inner_size([1040.0, 660.0])
+        .with_min_inner_size([760.0, 500.0]);
+    if let Some(icon_data) = icon {
+        viewport = viewport.with_icon(icon_data);
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Spotik")
-            .with_inner_size([1240.0, 780.0])
-            .with_min_inner_size([860.0, 560.0]),
+        viewport,
         ..Default::default()
     };
 
@@ -47,4 +53,15 @@ fn main() -> Result<()> {
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))?;
 
     Ok(())
+}
+
+fn load_app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/spotik_256.png");
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Some(egui::IconData {
+        rgba: img.into_raw(),
+        width,
+        height,
+    })
 }

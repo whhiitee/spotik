@@ -162,10 +162,10 @@ pub enum AudioQuality {
 impl AudioQuality {
     pub fn label(self) -> &'static str {
         match self {
-            AudioQuality::Low => "96 kbps (Low)",
-            AudioQuality::Normal => "160 kbps (Normal)",
-            AudioQuality::High => "320 kbps (High)",
-            AudioQuality::VeryHigh => "320 kbps (Lossless-ready)",
+            AudioQuality::Low => "96 кбит/с (Низкое)",
+            AudioQuality::Normal => "160 кбит/с (Обычное)",
+            AudioQuality::High => "320 кбит/с (Высокое)",
+            AudioQuality::VeryHigh => "320 кбит/с (Макс.)",
         }
     }
 

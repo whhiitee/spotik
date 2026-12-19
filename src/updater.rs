@@ -55,6 +55,7 @@ pub async fn check_for_update(client: &reqwest::Client) -> Result<Option<UpdateI
         .get(RELEASES_LATEST_URL)
         .header("User-Agent", format!("Spotik/{APP_VERSION}"))
         .header("Accept", "application/vnd.github+json")
+        .header("Cache-Control", "no-cache")
         .send()
         .await
         .context("Failed to contact GitHub Releases")?;

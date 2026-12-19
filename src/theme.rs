@@ -1,4 +1,5 @@
-use egui::{Color32, CornerRadius, Margin, Stroke, Style, Visuals};
+use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, Stroke, Style, Visuals};
+use std::sync::Arc;
 
 /// Minimalist Windows 11 Obsidian dark palette inspired by Fluent Dark & Spotify.
 pub struct Palette {
@@ -33,9 +34,56 @@ pub const PALETTE: Palette = Palette {
     danger: Color32::from_rgb(235, 87, 87),
 };
 
-pub const SIDEBAR_WIDTH: f32 = 228.0;
-pub const SIDEBAR_WIDTH_COMPACT: f32 = 64.0;
-pub const PLAYER_BAR_HEIGHT: f32 = 84.0;
+pub const SIDEBAR_WIDTH: f32 = 200.0;
+pub const SIDEBAR_WIDTH_COMPACT: f32 = 58.0;
+pub const PLAYER_BAR_HEIGHT: f32 = 74.0;
+
+/// Loads native Windows 11 Segoe UI / Consolas fonts so Cyrillic & Latin render razor-sharp.
+pub fn install_windows_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+
+    let regular_candidates = [
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\SegoeUI.ttf",
+        r"C:\Windows\Fonts\calibri.ttf",
+    ];
+    let mono_candidates = [
+        r"C:\Windows\Fonts\consola.ttf",
+        r"C:\Windows\Fonts\cascadiamono.ttf",
+    ];
+
+    for path in regular_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "segoe_ui".to_owned(),
+                Arc::new(FontData::from_owned(bytes)),
+            );
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .insert(0, "segoe_ui".to_owned());
+            break;
+        }
+    }
+
+    for path in mono_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "consolas".to_owned(),
+                Arc::new(FontData::from_owned(bytes)),
+            );
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .insert(0, "consolas".to_owned());
+            break;
+        }
+    }
+
+    ctx.set_fonts(fonts);
+}
 
 pub fn blend(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
@@ -93,11 +141,11 @@ pub fn apply_theme(ctx: &egui::Context, accent: Color32) {
     visuals.widgets.active.corner_radius = CornerRadius::same(6);
 
     style.visuals = visuals;
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(10.0, 6.0);
-    style.spacing.window_margin = Margin::same(14);
-    style.spacing.slider_width = 120.0;
-    style.spacing.scroll.bar_width = 6.0;
+    style.spacing.item_spacing = egui::vec2(7.0, 5.0);
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.spacing.window_margin = Margin::same(12);
+    style.spacing.slider_width = 104.0;
+    style.spacing.scroll.bar_width = 5.0;
     style.spacing.scroll.floating = true;
 
     ctx.set_style_of(egui::Theme::Dark, style);

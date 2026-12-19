@@ -30,8 +30,8 @@ pub fn show_track_table(
         ui.add_space(40.0);
         ui.vertical_centered(|ui| {
             ui.label(
-                RichText::new("No tracks to display")
-                    .size(16.0)
+                RichText::new("Нет треков для отображения")
+                    .size(15.0)
                     .color(PALETTE.text_secondary),
             );
         });
@@ -71,13 +71,13 @@ pub fn show_track_table(
 
     header_cell(ui, Rect::from_min_max(egui::pos2(hx, header_rect.top()), egui::pos2(hx + idx_w, header_rect.bottom())), "#", false, egui::Align2::CENTER_CENTER, SortColumn::Default, sort_col, sort_asc);
     hx += idx_w + 6.0;
-    header_cell(ui, Rect::from_min_max(egui::pos2(hx, header_rect.top()), egui::pos2(hx + title_w, header_rect.bottom())), "TITLE", true, egui::Align2::LEFT_CENTER, SortColumn::Title, sort_col, sort_asc);
+    header_cell(ui, Rect::from_min_max(egui::pos2(hx, header_rect.top()), egui::pos2(hx + title_w, header_rect.bottom())), "НАЗВАНИЕ", true, egui::Align2::LEFT_CENTER, SortColumn::Title, sort_col, sort_asc);
     hx += title_w + 6.0;
-    header_cell(ui, Rect::from_min_max(egui::pos2(hx, header_rect.top()), egui::pos2(hx + artist_w, header_rect.bottom())), "ARTIST", true, egui::Align2::LEFT_CENTER, SortColumn::Artist, sort_col, sort_asc);
+    header_cell(ui, Rect::from_min_max(egui::pos2(hx, header_rect.top()), egui::pos2(hx + artist_w, header_rect.bottom())), "ИСПОЛНИТЕЛЬ", true, egui::Align2::LEFT_CENTER, SortColumn::Artist, sort_col, sort_asc);
     hx += artist_w + 6.0;
-    header_cell(ui, Rect::from_min_max(egui::pos2(hx, header_rect.top()), egui::pos2(hx + album_w, header_rect.bottom())), "ALBUM", true, egui::Align2::LEFT_CENTER, SortColumn::Album, sort_col, sort_asc);
+    header_cell(ui, Rect::from_min_max(egui::pos2(hx, header_rect.top()), egui::pos2(hx + album_w, header_rect.bottom())), "АЛЬБОМ", true, egui::Align2::LEFT_CENTER, SortColumn::Album, sort_col, sort_asc);
     hx += album_w + 6.0 + like_w + 6.0;
-    header_cell(ui, Rect::from_min_max(egui::pos2(hx, header_rect.top()), egui::pos2(hx + dur_w - 10.0, header_rect.bottom())), "TIME", true, egui::Align2::RIGHT_CENTER, SortColumn::Duration, sort_col, sort_asc);
+    header_cell(ui, Rect::from_min_max(egui::pos2(hx, header_rect.top()), egui::pos2(hx + dur_w - 10.0, header_rect.bottom())), "ВРЕМЯ", true, egui::Align2::RIGHT_CENTER, SortColumn::Duration, sort_col, sort_asc);
     let _ = hcy;
     ui.add_space(4.0);
     let sep_rect = ui.available_rect_before_wrap();
@@ -90,7 +90,7 @@ pub fn show_track_table(
     );
     ui.add_space(4.0);
 
-    let row_height = 50.0;
+    let row_height = 46.0;
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show_rows(ui, row_height, indices.len(), |ui, row_range| {
@@ -251,18 +251,18 @@ pub fn show_track_table(
 
                 // Right-click context menu
                 resp.context_menu(|ui| {
-                    if ui.button("Play now").clicked() {
+                    if ui.button("Воспроизвести").clicked() {
                         action = Some(TrackAction::PlayAt(real_idx));
                         ui.close();
                     }
-                    if ui.button("Add to queue").clicked() {
+                    if ui.button("Добавить в очередь").clicked() {
                         action = Some(TrackAction::AddToQueue(track.clone()));
                         ui.close();
                     }
                     let like_label = if track.liked {
-                        "Remove from Liked"
+                        "Убрать из любимых"
                     } else {
-                        "Save to Liked"
+                        "В любимые треки"
                     };
                     if ui.button(like_label).clicked() {
                         action = Some(TrackAction::ToggleLike(track.clone()));

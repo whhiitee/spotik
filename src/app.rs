@@ -26,7 +26,7 @@ use crate::spotify::api::{RemotePlaybackState, SpotifyApiClient};
 use crate::spotify::auth::{login_pkce, redirect_uri};
 use crate::theme::{
     PALETTE, PLAYER_BAR_HEIGHT, SIDEBAR_WIDTH, SIDEBAR_WIDTH_COMPACT, apply_theme, blend,
-    with_alpha,
+    install_windows_fonts, with_alpha,
 };
 use crate::ui::icons::{Icon, draw_icon, icon_button, placeholder_art};
 use crate::ui::track_table::{TrackAction, show_track_table};
@@ -169,6 +169,7 @@ impl SpotikApp {
         let local_tracks = load_local_index(&paths.local_index_file);
 
         let accent = PALETTE.accent_default;
+        install_windows_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, accent);
 
         let mut app = Self {
@@ -314,7 +315,7 @@ impl SpotikApp {
             return;
         }
         self.update_downloading = true;
-        self.show_toast(format!("Downloading Spotik {}...", info.version), false);
+        self.show_toast(format!("Скачиваю Spotik {}...", info.version), false);
         let http = self.http.clone();
         let tx = self.event_tx.clone();
         self.rt.spawn(async move {
@@ -356,14 +357,14 @@ impl SpotikApp {
     fn start_spotify_login(&mut self) {
         let client_id = self.config.spotify_client_id.trim().to_string();
         if client_id.is_empty() {
-            self.show_toast("Enter your Spotify Client ID in Settings first.", true);
+            self.show_toast("Сначала введи Spotify Client ID в настройках.", true);
             return;
         }
         let port = self.config.spotify_redirect_port;
         let http = self.http.clone();
         let tx = self.event_tx.clone();
         self.spotify_connecting = true;
-        self.show_toast("Opening browser for Spotify sign-in...", false);
+        self.show_toast("Открываю браузер для входа в Spotify...", false);
 
         self.rt.spawn(async move {
             match login_pkce(&http, &client_id, port).await {
@@ -395,7 +396,7 @@ impl SpotikApp {
         self.recent_tracks.clear();
         self.devices.clear();
         self.using_remote_spotify = false;
-        self.show_toast("Disconnected from Spotify.", false);
+        self.show_toast("Отключено от Spotify.", false);
     }
 
     fn refresh_spotify_library(&mut self) {
@@ -858,7 +859,7 @@ impl SpotikApp {
             match ev {
                 AppEvent::SpotifyConnected { api, profile } => {
                     self.spotify_connecting = false;
-                    self.show_toast(format!("Connected as {}", profile.display_name), false);
+                    self.show_toast(format!("Подключено как {}", profile.display_name), false);
                     self.spotify_api = Some(api);
                     self.spotify_profile = Some(profile);
                     self.refresh_spotify_library();
@@ -955,7 +956,7 @@ impl SpotikApp {
                     let count = tracks.len();
                     self.local_tracks = tracks;
                     self.local_scanning = false;
-                    self.show_toast(format!("Indexed {count} local tracks"), false);
+                    self.show_toast(format!("Проиндексировано {count} локальных треков"), false);
                 }
                 AppEvent::UpdateCheckFinished { manual, result } => {
                     self.update_checking = false;
@@ -964,13 +965,13 @@ impl SpotikApp {
                             let ver = info.version.clone();
                             self.available_update = Some(info);
                             self.update_banner_dismissed = false;
-                            self.show_toast(format!("Update available: Spotik v{ver}"), false);
+                            self.show_toast(format!("Доступно обновление: Spotik v{ver}"), false);
                         }
                         Ok(None) => {
                             self.available_update = None;
                             if manual {
                                 self.show_toast(
-                                    format!("You're up to date (v{APP_VERSION})."),
+                                    format!("У тебя актуальная версия (v{APP_VERSION})."),
                                     false,
                                 );
                             }
@@ -1178,7 +1179,7 @@ impl SpotikApp {
                     26.0,
                     Icon::SidebarToggle,
                     PALETTE.text_secondary,
-                    "Toggle compact sidebar",
+                    "Свернуть / развернуть меню",
                 )
                 .clicked()
                 {
@@ -1191,13 +1192,13 @@ impl SpotikApp {
         ui.add_space(12.0);
 
         let nav_items = [
-            (AppView::Home, "Home", Icon::Home),
-            (AppView::Search, "Search", Icon::Search),
-            (AppView::LikedSongs, "Liked Songs", Icon::Heart { filled: true }),
-            (AppView::LocalMusic, "Local Music", Icon::Folder),
-            (AppView::Lyrics, "Lyrics", Icon::Lyrics),
-            (AppView::Queue, "Queue", Icon::Queue),
-            (AppView::Settings, "Settings", Icon::Settings),
+            (AppView::Home, "Главная", Icon::Home),
+            (AppView::Search, "Поиск", Icon::Search),
+            (AppView::LikedSongs, "Любимые", Icon::Heart { filled: true }),
+            (AppView::LocalMusic, "Локальные", Icon::Folder),
+            (AppView::Lyrics, "Текст", Icon::Lyrics),
+            (AppView::Queue, "Очередь", Icon::Queue),
+            (AppView::Settings, "Настройки", Icon::Settings),
         ];
 
         for (target, label, icon) in nav_items {
@@ -1211,7 +1212,7 @@ impl SpotikApp {
         if !compact && !self.playlists.is_empty() {
             ui.add_space(14.0);
             ui.label(
-                RichText::new("PLAYLISTS")
+                RichText::new("ПЛЕЙЛИСТЫ")
                     .size(10.5)
                     .strong()
                     .color(PALETTE.text_muted),
@@ -1266,7 +1267,7 @@ impl SpotikApp {
     fn draw_home(&mut self, ui: &mut Ui, requested_art: &mut Vec<String>) {
         // Minimalist hero header with accent tint
         let header_rect = ui.available_rect_before_wrap();
-        let hero_h = 84.0;
+        let hero_h = 72.0;
         let bg_rect = Rect::from_min_size(header_rect.min, vec2(header_rect.width(), hero_h));
         ui.painter().rect_filled(
             bg_rect,
@@ -1285,21 +1286,21 @@ impl SpotikApp {
             ui.vertical(|ui| {
                 ui.add_space(16.0);
                 let greeting = match &self.spotify_profile {
-                    Some(p) => format!("Welcome back, {}", p.display_name),
-                    None => "Your Music, Zero Bloat".to_string(),
+                    Some(p) => format!("С возвращением, {}", p.display_name),
+                    None => "Твоя музыка, без лишнего".to_string(),
                 };
                 ui.label(
                     RichText::new(greeting)
-                        .size(22.0)
+                        .size(20.0)
                         .strong()
                         .color(PALETTE.text_primary),
                 );
                 let sub = format!(
-                    "{} local tracks indexed  ·  {} Spotify tracks synced",
+                    "Локальных треков: {}  ·  В Spotify: {}",
                     self.local_tracks.len(),
                     self.liked_tracks.len()
                 );
-                ui.label(RichText::new(sub).size(12.5).color(PALETTE.text_secondary));
+                ui.label(RichText::new(sub).size(12.0).color(PALETTE.text_secondary));
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1308,7 +1309,7 @@ impl SpotikApp {
                     if ui
                         .add(
                             egui::Button::new(
-                                RichText::new("Connect Spotify").color(Color32::BLACK).strong(),
+                                RichText::new("Подключить Spotify").color(Color32::BLACK).strong(),
                             )
                             .fill(self.accent)
                             .corner_radius(16.0),
@@ -1318,7 +1319,7 @@ impl SpotikApp {
                         self.view = AppView::Settings;
                     }
                 }
-                if ui.button("Command Palette (Ctrl+K)").clicked() {
+                if ui.button("Команды (Ctrl+K)").clicked() {
                     self.show_palette = true;
                     self.palette_query.clear();
                 }
@@ -1329,7 +1330,7 @@ impl SpotikApp {
 
         if !self.recent_tracks.is_empty() {
             ui.label(
-                RichText::new("RECENTLY PLAYED")
+                RichText::new("НЕДАВНО ПРОСЛУШАННЫЕ")
                     .size(11.0)
                     .strong()
                     .color(PALETTE.text_muted),
@@ -1352,7 +1353,7 @@ impl SpotikApp {
             }
         } else if !self.local_tracks.is_empty() {
             ui.label(
-                RichText::new("FROM YOUR LOCAL LIBRARY")
+                RichText::new("ИЗ ЛОКАЛЬНОЙ БИБЛИОТЕКИ")
                     .size(11.0)
                     .strong()
                     .color(PALETTE.text_muted),
@@ -1377,7 +1378,7 @@ impl SpotikApp {
             ui.add_space(40.0);
             ui.vertical_centered(|ui| {
                 ui.label(
-                    RichText::new("Start listening in seconds")
+                    RichText::new("Начни слушать прямо сейчас")
                         .size(18.0)
                         .strong()
                         .color(PALETTE.text_primary),
@@ -1385,16 +1386,16 @@ impl SpotikApp {
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(
-                        "Connect your Spotify account or add a local music folder (FLAC, MP3, OGG, M4A, WAV).",
+                        "Подключи аккаунт Spotify или добавь папку с локальной музыкой (FLAC, MP3, OGG, M4A, WAV).",
                     )
                     .color(PALETTE.text_secondary),
                 );
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Open Settings").clicked() {
+                    if ui.button("Открыть настройки").clicked() {
                         self.view = AppView::Settings;
                     }
-                    if ui.button("Scan Music Folder").clicked() {
+                    if ui.button("Сканировать папку").clicked() {
                         self.start_local_scan();
                     }
                 });
@@ -1404,15 +1405,15 @@ impl SpotikApp {
 
     fn draw_liked(&mut self, ui: &mut Ui, requested_art: &mut Vec<String>) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Liked Songs").size(24.0).strong());
+            ui.label(RichText::new("Любимые треки").size(24.0).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Refresh").clicked() {
+                if ui.button("Обновить").clicked() {
                     self.refresh_spotify_library();
                 }
                 if !self.liked_tracks.is_empty()
                     && ui
                         .add(
-                            egui::Button::new(RichText::new("Play All").color(Color32::BLACK).strong())
+                            egui::Button::new(RichText::new("Слушать всё").color(Color32::BLACK).strong())
                                 .fill(self.accent)
                                 .corner_radius(16.0),
                         )
@@ -1427,7 +1428,7 @@ impl SpotikApp {
 
         if self.spotify_api.is_none() {
             ui.label(
-                RichText::new("Sign in to Spotify in Settings to sync your Liked Songs.")
+                RichText::new("Войди в Spotify в разделе «Настройки», чтобы синхронизировать любимые треки.")
                     .color(PALETTE.text_secondary),
             );
             return;
@@ -1452,17 +1453,17 @@ impl SpotikApp {
 
     fn draw_local_music(&mut self, ui: &mut Ui, requested_art: &mut Vec<String>) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Local Music").size(24.0).strong());
+            ui.label(RichText::new("Локальная музыка").size(24.0).strong());
             ui.label(
-                RichText::new(format!("{} tracks", self.local_tracks.len()))
+                RichText::new(format!("{} треков", self.local_tracks.len()))
                     .size(12.5)
                     .color(PALETTE.text_muted),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let scan_label = if self.local_scanning {
-                    "Scanning..."
+                    "Сканирование..."
                 } else {
-                    "Rescan Folders"
+                    "Пересканировать"
                 };
                 if ui
                     .add_enabled(!self.local_scanning, egui::Button::new(scan_label))
@@ -1473,7 +1474,7 @@ impl SpotikApp {
                 if !self.local_tracks.is_empty()
                     && ui
                         .add(
-                            egui::Button::new(RichText::new("Play All").color(Color32::BLACK).strong())
+                            egui::Button::new(RichText::new("Слушать всё").color(Color32::BLACK).strong())
                                 .fill(self.accent)
                                 .corner_radius(16.0),
                         )
@@ -1488,7 +1489,7 @@ impl SpotikApp {
         ui.add_space(8.0);
         ui.add(
             egui::TextEdit::singleline(&mut self.local_filter)
-                .hint_text("Filter local tracks by title, artist, or album...")
+                .hint_text("Фильтр по названию, исполнителю или альбому...")
                 .desired_width(360.0),
         );
         ui.add_space(8.0);
@@ -1525,11 +1526,11 @@ impl SpotikApp {
     }
 
     fn draw_search(&mut self, ui: &mut Ui, requested_art: &mut Vec<String>) {
-        ui.label(RichText::new("Search").size(24.0).strong());
+        ui.label(RichText::new("Поиск").size(24.0).strong());
         ui.add_space(8.0);
         let resp = ui.add(
             egui::TextEdit::singleline(&mut self.search_input)
-                .hint_text("Search tracks, artists, albums (Spotify + Local)...")
+                .hint_text("Поиск треков, исполнителей и альбомов (Spotify + локально)...")
                 .desired_width(ui.available_width().min(520.0)),
         );
         if resp.changed() {
@@ -1538,7 +1539,7 @@ impl SpotikApp {
 
         if self.search_loading {
             ui.add_space(6.0);
-            ui.label(RichText::new("Searching...").color(PALETTE.text_muted));
+            ui.label(RichText::new("Поиск...").color(PALETTE.text_muted));
         }
 
         let q_l = self.search_input.trim().to_lowercase();
@@ -1557,7 +1558,7 @@ impl SpotikApp {
         if !self.search_results.albums.is_empty() {
             ui.add_space(12.0);
             ui.label(
-                RichText::new("ALBUMS")
+                RichText::new("АЛЬБОМЫ")
                     .size(11.0)
                     .strong()
                     .color(PALETTE.text_muted),
@@ -1605,7 +1606,7 @@ impl SpotikApp {
                 if !self.active_playlist_tracks.is_empty()
                     && ui
                         .add(
-                            egui::Button::new(RichText::new("Play All").color(Color32::BLACK).strong())
+                            egui::Button::new(RichText::new("Слушать всё").color(Color32::BLACK).strong())
                                 .fill(self.accent)
                                 .corner_radius(16.0),
                         )
@@ -1655,7 +1656,7 @@ impl SpotikApp {
             ui.vertical(|ui| {
                 ui.label(RichText::new(name).size(24.0).strong());
                 ui.label(
-                    RichText::new(format!("{} tracks", self.active_album_tracks.len()))
+                    RichText::new(format!("{} треков", self.active_album_tracks.len()))
                         .color(PALETTE.text_muted),
                 );
             });
@@ -1663,7 +1664,7 @@ impl SpotikApp {
                 if !self.active_album_tracks.is_empty()
                     && ui
                         .add(
-                            egui::Button::new(RichText::new("Play Album").color(Color32::BLACK).strong())
+                            egui::Button::new(RichText::new("Слушать альбом").color(Color32::BLACK).strong())
                                 .fill(self.accent)
                                 .corner_radius(16.0),
                         )
@@ -1696,7 +1697,7 @@ impl SpotikApp {
         let Some(track) = self.current_track().cloned() else {
             ui.centered_and_justified(|ui| {
                 ui.label(
-                    RichText::new("Play any track to view synchronized lyrics")
+                    RichText::new("Включи любой трек, чтобы увидеть синхронизированный текст")
                         .size(16.0)
                         .color(PALETTE.text_secondary),
                 );
@@ -1720,7 +1721,7 @@ impl SpotikApp {
         ui.add_space(14.0);
 
         if self.lyrics_loading {
-            ui.label(RichText::new("Fetching lyrics from LRCLIB...").color(PALETTE.text_muted));
+            ui.label(RichText::new("Загружаю текст из LRCLIB...").color(PALETTE.text_muted));
             return;
         }
 
@@ -1728,12 +1729,12 @@ impl SpotikApp {
             ui.vertical_centered(|ui| {
                 ui.add_space(60.0);
                 ui.label(
-                    RichText::new("No lyrics found for this track.")
+                    RichText::new("Текст для этого трека не найден.")
                         .size(16.0)
                         .color(PALETTE.text_secondary),
                 );
                 ui.add_space(10.0);
-                if ui.button("Retry").clicked() {
+                if ui.button("Повторить").clicked() {
                     self.lyrics_track_key = None;
                     self.fetch_lyrics_for(&track);
                 }
@@ -1790,13 +1791,13 @@ impl SpotikApp {
 
     fn draw_queue_view(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Queue").size(24.0).strong());
+            ui.label(RichText::new("Очередь").size(24.0).strong());
             ui.label(
-                RichText::new(format!("{} tracks", self.queue.len()))
+                RichText::new(format!("{} треков", self.queue.len()))
                     .color(PALETTE.text_muted),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Clear Queue").clicked() {
+                if ui.button("Очистить").clicked() {
                     self.local_audio.stop();
                     self.queue.clear();
                     self.queue_index = None;
@@ -1807,7 +1808,7 @@ impl SpotikApp {
         ui.add_space(12.0);
 
         if self.queue.is_empty() {
-            ui.label(RichText::new("Your queue is empty.").color(PALETTE.text_secondary));
+            ui.label(RichText::new("Очередь пуста.").color(PALETTE.text_secondary));
             return;
         }
 
@@ -1876,18 +1877,18 @@ impl SpotikApp {
     }
 
     fn draw_settings_view(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("Settings").size(24.0).strong());
+        ui.label(RichText::new("Настройки").size(24.0).strong());
         ui.add_space(12.0);
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // Spotify Account Card
-                section_card(ui, "Spotify Account", |ui| {
+                section_card(ui, "Аккаунт Spotify", |ui| {
                     if let Some(profile) = self.spotify_profile.clone() {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(format!("Signed in as {}", profile.display_name))
+                                RichText::new(format!("Вы вошли как {}", profile.display_name))
                                     .strong()
                                     .color(self.accent),
                             );
@@ -1897,10 +1898,10 @@ impl SpotikApp {
                                 );
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.button("Sign Out").clicked() {
+                                if ui.button("Выйти").clicked() {
                                     self.logout_spotify();
                                 }
-                                if ui.button("Sync Library").clicked() {
+                                if ui.button("Синхронизировать").clicked() {
                                     self.refresh_spotify_library();
                                 }
                             });
@@ -1908,7 +1909,7 @@ impl SpotikApp {
                     } else {
                         ui.label(
                             RichText::new(
-                                "Create a Spotify Developer App (Premium required in Dev Mode) and add this Redirect URI:",
+                                "Создай приложение в Spotify Developer Dashboard (нужен Premium) и добавь этот Redirect URI:",
                             )
                             .size(12.0)
                             .color(PALETTE.text_secondary),
@@ -1921,7 +1922,7 @@ impl SpotikApp {
                                 .add(
                                     egui::TextEdit::singleline(&mut self.config.spotify_client_id)
                                         .desired_width(320.0)
-                                        .hint_text("Paste your Spotify Client ID"),
+                                        .hint_text("Вставьте ваш Spotify Client ID"),
                                 )
                                 .changed()
                             {
@@ -1934,9 +1935,9 @@ impl SpotikApp {
                                 !self.spotify_connecting,
                                 egui::Button::new(
                                     RichText::new(if self.spotify_connecting {
-                                        "Waiting for browser..."
+                                        "Ожидание браузера..."
                                     } else {
-                                        "Sign in with Spotify (PKCE)"
+                                        "Войти через Spotify (PKCE)"
                                     })
                                     .color(Color32::BLACK)
                                     .strong(),
@@ -1953,13 +1954,13 @@ impl SpotikApp {
                 ui.add_space(12.0);
 
                 // Local Music Folders
-                section_card(ui, "Local Music Folders", |ui| {
+                section_card(ui, "Локальные папки с музыкой", |ui| {
                     let mut remove_idx = None;
                     for (i, folder) in self.config.local_folders.iter().enumerate() {
                         ui.horizontal(|ui| {
                             ui.label(folder.to_string_lossy().to_string());
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("Remove").clicked() {
+                                if ui.small_button("Удалить").clicked() {
                                     remove_idx = Some(i);
                                 }
                             });
@@ -1976,7 +1977,7 @@ impl SpotikApp {
                                 .desired_width(320.0)
                                 .hint_text(r"C:\Users\...\Music"),
                         );
-                        if ui.button("Add Folder").clicked() {
+                        if ui.button("Добавить").clicked() {
                             let p = PathBuf::from(self.new_folder_input.trim());
                             if p.exists() && p.is_dir() && !self.config.local_folders.contains(&p) {
                                 self.config.local_folders.push(p);
@@ -1984,10 +1985,10 @@ impl SpotikApp {
                                 self.config_dirty = true;
                                 self.start_local_scan();
                             } else {
-                                self.show_toast("Please enter an existing directory path.", true);
+                                self.show_toast("Укажи существующий путь к папке.", true);
                             }
                         }
-                        if ui.button("Rescan").clicked() {
+                        if ui.button("Сканировать").clicked() {
                             self.start_local_scan();
                         }
                     });
@@ -1996,9 +1997,9 @@ impl SpotikApp {
                 ui.add_space(12.0);
 
                 // Audio & Appearance
-                section_card(ui, "Audio & Interface", |ui| {
+                section_card(ui, "Аудио и интерфейс", |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("Streaming Quality:");
+                        ui.label("Качество потока:");
                         egui::ComboBox::from_id_salt("audio_quality")
                             .selected_text(self.config.audio_quality.label())
                             .show_ui(ui, |ui| {
@@ -2019,7 +2020,7 @@ impl SpotikApp {
                     if ui
                         .checkbox(
                             &mut self.config.dynamic_accent,
-                            "Dynamic accent color from album artwork",
+                            "Динамический акцентный цвет из обложки",
                         )
                         .changed()
                     {
@@ -2028,7 +2029,7 @@ impl SpotikApp {
                     if ui
                         .checkbox(
                             &mut self.config.show_visualizer,
-                            "Show minimalist audio visualizer",
+                            "Минималистичный визуализатор звука",
                         )
                         .changed()
                     {
@@ -2037,7 +2038,7 @@ impl SpotikApp {
                     if ui
                         .checkbox(
                             &mut self.config.enable_smtc,
-                            "Windows 11 media keys & SMTC integration",
+                            "Медиа-клавиши и SMTC Windows 11",
                         )
                         .changed()
                     {
@@ -2048,18 +2049,18 @@ impl SpotikApp {
                 ui.add_space(12.0);
 
                 // Cache & Storage
-                section_card(ui, "Cache & Storage", |ui| {
+                section_card(ui, "Кэш и хранилище", |ui| {
                     let cache_mb = self.paths.cache_size_bytes() as f64 / (1024.0 * 1024.0);
                     ui.horizontal(|ui| {
-                        ui.label(format!("Media cache size: {cache_mb:.1} MB"));
-                        if ui.button("Clear Cache").clicked() {
+                        ui.label(format!("Размер кэша обложек и текстов: {cache_mb:.1} МБ"));
+                        if ui.button("Очистить кэш").clicked() {
                             let _ = self.paths.clear_media_cache();
                             self.artwork.clear();
-                            self.show_toast("Media cache cleared.", false);
+                            self.show_toast("Кэш обложек и текстов очищен.", false);
                         }
                     });
                     ui.label(
-                        RichText::new(format!("Config: {}", self.paths.config_file.display()))
+                        RichText::new(format!("Конфиг: {}", self.paths.config_file.display()))
                             .size(11.0)
                             .color(PALETTE.text_muted),
                     );
@@ -2068,17 +2069,17 @@ impl SpotikApp {
                 ui.add_space(12.0);
 
                 // Updates & Version
-                section_card(ui, "Updates", |ui| {
+                section_card(ui, "Обновления", |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(format!("Current version: v{APP_VERSION}"));
+                        ui.label(format!("Текущая версия: v{APP_VERSION}"));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
                                 .add_enabled(
                                     !self.update_checking && !self.update_downloading,
                                     egui::Button::new(if self.update_checking {
-                                        "Checking..."
+                                        "Проверка..."
                                     } else {
-                                        "Check for Updates"
+                                        "Проверить обновления"
                                     }),
                                 )
                                 .clicked()
@@ -2090,7 +2091,7 @@ impl SpotikApp {
                     if ui
                         .checkbox(
                             &mut self.config.auto_check_updates,
-                            "Automatically check for updates on startup",
+                            "Автоматически проверять обновления при запуске",
                         )
                         .changed()
                     {
@@ -2099,7 +2100,7 @@ impl SpotikApp {
                     if let Some(info) = self.available_update.clone() {
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new(format!("New version available: {}", info.tag_name))
+                            RichText::new(format!("Доступна новая версия: {}", info.tag_name))
                                 .strong()
                                 .color(self.accent),
                         );
@@ -2114,9 +2115,9 @@ impl SpotikApp {
                                     !self.update_downloading,
                                     egui::Button::new(
                                         RichText::new(if self.update_downloading {
-                                            "Downloading..."
+                                            "Загрузка..."
                                         } else {
-                                            "Download & Install"
+                                            "Скачать и установить"
                                         })
                                         .color(Color32::BLACK)
                                         .strong(),
@@ -2127,7 +2128,7 @@ impl SpotikApp {
                             {
                                 self.install_available_update(info.clone());
                             }
-                            if ui.button("Open Release Page").clicked() {
+                            if ui.button("Открыть релиз").clicked() {
                                 let _ = open::that(&info.release_url);
                             }
                         });
@@ -2137,16 +2138,16 @@ impl SpotikApp {
                 ui.add_space(12.0);
 
                 // Keyboard Shortcuts reference
-                section_card(ui, "Keyboard Shortcuts", |ui| {
+                section_card(ui, "Горячие клавиши", |ui| {
                     for (k, d) in [
-                        ("Space", "Play / Pause"),
-                        ("Ctrl + K", "Open Command Palette"),
-                        ("Left / Right", "Seek ±5 seconds"),
-                        ("Ctrl + Left / Right", "Previous / Next track"),
-                        ("Ctrl + Up / Down", "Volume ±5%"),
-                        ("M", "Mute / Unmute"),
-                        ("L", "Toggle Synchronized Lyrics"),
-                        ("Q", "Toggle Queue"),
+                        ("Space", "Пауза / Воспроизведение"),
+                        ("Ctrl + K", "Палитра команд"),
+                        ("Left / Right", "Перемотка ±5 сек"),
+                        ("Ctrl + Left / Right", "Предыдущий / следующий трек"),
+                        ("Ctrl + Up / Down", "Громкость ±5%"),
+                        ("M", "Выключить / включить звук"),
+                        ("L", "Открыть / скрыть текст песни"),
+                        ("Q", "Открыть / скрыть очередь"),
                     ] {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(k).monospace().strong().color(self.accent));
@@ -2221,7 +2222,7 @@ impl SpotikApp {
                             } else {
                                 PALETTE.text_muted
                             },
-                            "Like / Unlike",
+                            "Нравится / Убрать",
                         )
                         .clicked()
                         {
@@ -2230,7 +2231,7 @@ impl SpotikApp {
                     } else {
                         placeholder_art(ui, art_rect, PALETTE.bg_elevated);
                         ui.add_space(6.0);
-                        ui.label(RichText::new("Nothing playing").color(PALETTE.text_muted));
+                        ui.label(RichText::new("Ничего не играет").color(PALETTE.text_muted));
                     }
                 },
             );
@@ -2253,7 +2254,7 @@ impl SpotikApp {
                             } else {
                                 PALETTE.text_muted
                             },
-                            "Shuffle",
+                            "Перемешать",
                         )
                         .clicked()
                         {
@@ -2274,7 +2275,7 @@ impl SpotikApp {
                             30.0,
                             Icon::Prev,
                             PALETTE.text_secondary,
-                            "Previous (Ctrl+Left)",
+                            "Назад (Ctrl+Left)",
                         )
                         .clicked()
                         {
@@ -2309,7 +2310,7 @@ impl SpotikApp {
                             30.0,
                             Icon::Next,
                             PALETTE.text_secondary,
-                            "Next (Ctrl+Right)",
+                            "Далее (Ctrl+Right)",
                         )
                         .clicked()
                         {
@@ -2330,7 +2331,7 @@ impl SpotikApp {
                             } else {
                                 PALETTE.text_muted
                             },
-                            "Repeat",
+                            "Повтор",
                         )
                         .clicked()
                         {
@@ -2441,7 +2442,7 @@ impl SpotikApp {
                             muted: self.config.muted,
                         },
                         PALETTE.text_secondary,
-                        "Mute / Unmute (M)",
+                        "Звук / Без звука (M)",
                     )
                     .clicked()
                     {
@@ -2457,7 +2458,7 @@ impl SpotikApp {
                         } else {
                             PALETTE.text_muted
                         },
-                        "Spotify Connect Devices",
+                        "Устройства Spotify Connect",
                     )
                     .clicked()
                     {
@@ -2484,7 +2485,7 @@ impl SpotikApp {
                         } else {
                             PALETTE.text_muted
                         },
-                        "10-Band Equalizer & Speed",
+                        "10-полосный эквалайзер и скорость",
                     )
                     .clicked()
                     {
@@ -2518,14 +2519,14 @@ impl SpotikApp {
     fn draw_overlays(&mut self, ctx: &egui::Context) {
         // 10-band EQ Popover
         if self.show_eq_popup {
-            egui::Window::new("Equalizer & Speed")
+            egui::Window::new("Эквалайзер и скорость")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-20.0, -(PLAYER_BAR_HEIGHT + 12.0)))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
                         if ui
-                            .checkbox(&mut self.config.eq.enabled, "Enable 10-Band EQ")
+                            .checkbox(&mut self.config.eq.enabled, "Включить 10-полосный EQ")
                             .changed()
                         {
                             self.local_audio.update_eq(&self.config.eq);
@@ -2581,7 +2582,7 @@ impl SpotikApp {
                     });
                     ui.separator();
                     ui.horizontal(|ui| {
-                        ui.label("Playback speed:");
+                        ui.label("Скорость воспроизведения:");
                         let mut spd = self.config.playback_speed;
                         if ui
                             .add(egui::Slider::new(&mut spd, 0.5..=2.0).suffix("x"))
@@ -2597,13 +2598,13 @@ impl SpotikApp {
 
         // Spotify Connect Devices Popover
         if self.show_devices_popup {
-            egui::Window::new("Devices")
+            egui::Window::new("Устройства")
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-20.0, -(PLAYER_BAR_HEIGHT + 12.0)))
                 .show(ctx, |ui| {
                     ui.label(
-                        RichText::new("Local Audio Output (WASAPI)")
+                        RichText::new("Локальный вывод (WASAPI)")
                             .strong()
                             .color(if !self.using_remote_spotify {
                                 self.accent
@@ -2614,11 +2615,11 @@ impl SpotikApp {
                     ui.separator();
                     if self.devices.is_empty() {
                         ui.label(
-                            RichText::new("No active Spotify Connect devices found.")
+                            RichText::new("Активные устройства Spotify Connect не найдены.")
                                 .color(PALETTE.text_muted),
                         );
                         ui.label(
-                            RichText::new("Open Spotify on your PC or phone, then click Refresh.")
+                            RichText::new("Открой Spotify на ПК или телефоне и нажми «Обновить устройства».")
                                 .size(11.5)
                                 .color(PALETTE.text_secondary),
                         );
@@ -2639,7 +2640,7 @@ impl SpotikApp {
                         }
                     }
                     ui.add_space(6.0);
-                    if ui.button("Refresh Devices").clicked() {
+                    if ui.button("Обновить устройства").clicked() {
                         if let Some(api) = self.spotify_api.clone() {
                             let tx = self.event_tx.clone();
                             self.rt.spawn(async move {
@@ -2654,7 +2655,7 @@ impl SpotikApp {
 
         // Command Palette (Ctrl+K)
         if self.show_palette {
-            egui::Window::new("Command Palette")
+            egui::Window::new("Командная палитра")
                 .title_bar(false)
                 .collapsible(false)
                 .resizable(false)
@@ -2663,7 +2664,7 @@ impl SpotikApp {
                 .show(ctx, |ui| {
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut self.palette_query)
-                            .hint_text("Jump to track, view, or command...")
+                            .hint_text("Перейти к треку, разделу или команде...")
                             .desired_width(f32::INFINITY),
                     );
                     edit.request_focus();
@@ -2672,12 +2673,12 @@ impl SpotikApp {
 
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for (label, target) in [
-                            ("Go to Home", AppView::Home),
-                            ("Go to Liked Songs", AppView::LikedSongs),
-                            ("Go to Local Music", AppView::LocalMusic),
-                            ("Go to Lyrics", AppView::Lyrics),
-                            ("Go to Queue", AppView::Queue),
-                            ("Go to Settings", AppView::Settings),
+                            ("Перейти: Главная", AppView::Home),
+                            ("Перейти: Любимые", AppView::LikedSongs),
+                            ("Перейти: Локальная музыка", AppView::LocalMusic),
+                            ("Перейти: Текст", AppView::Lyrics),
+                            ("Перейти: Очередь", AppView::Queue),
+                            ("Перейти: Настройки", AppView::Settings),
                         ] {
                             if (q.is_empty() || label.to_lowercase().contains(&q))
                                 && ui.button(label).clicked()
@@ -2701,7 +2702,7 @@ impl SpotikApp {
                                 .collect();
                             for (idx, t) in matches {
                                 if ui
-                                    .button(format!("Play: {} — {}", t.title, t.artist))
+                                    .button(format!("Включить: {} — {}", t.title, t.artist))
                                     .clicked()
                                 {
                                     self.play_track_list(self.local_tracks.clone(), idx);
@@ -2752,7 +2753,7 @@ impl SpotikApp {
             TrackAction::PlayAt(idx) => self.play_track_list(list, idx),
             TrackAction::AddToQueue(track) => {
                 self.queue.push(track.clone());
-                self.show_toast(format!("Added \"{}\" to queue", track.title), false);
+                self.show_toast(format!("Добавлено в очередь: \"{}\"", track.title), false);
             }
             TrackAction::ToggleLike(track) => self.toggle_like(track),
         }
@@ -2832,23 +2833,23 @@ impl eframe::App for SpotikApp {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(format!(
-                                            "Spotik {} is available (you have v{APP_VERSION})",
+                                            "Доступен Spotik {} (сейчас установлена v{APP_VERSION})",
                                             info.tag_name
                                         ))
                                         .size(12.5)
                                         .strong(),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.small_button("Dismiss").clicked() {
+                                        if ui.small_button("Скрыть").clicked() {
                                             self.update_banner_dismissed = true;
                                         }
                                         if ui
                                             .add_enabled(
                                                 !self.update_downloading,
                                                 egui::Button::new(if self.update_downloading {
-                                                    "Downloading..."
+                                                    "Загрузка..."
                                                 } else {
-                                                    "Update Now"
+                                                    "Обновить сейчас"
                                                 }),
                                             )
                                             .clicked()
@@ -2942,14 +2943,14 @@ fn sidebar_item(
 
 fn friendly_spotify_error(raw: &str) -> String {
     if raw.contains("NO_ACTIVE_DEVICE") {
-        "No active Spotify device found. Open Spotify on your PC or phone, then click the Devices icon."
+        "Нет активного устройства Spotify. Открой Spotify на ПК или телефоне и нажми иконку устройств."
             .to_string()
     } else if raw.contains("PREMIUM_REQUIRED") {
-        "Spotify Premium is required to control playback via Spotify Connect.".to_string()
+        "Для управления воспроизведением через Spotify Connect нужен Premium.".to_string()
     } else if raw.contains("403") {
-        "Spotify denied this action (check Premium status and app permissions).".to_string()
+        "Spotify отклонил действие (проверь подписку Premium и права приложения).".to_string()
     } else if raw.contains("401") {
-        "Spotify session expired. Please sign in again in Settings.".to_string()
+        "Сессия Spotify истекла. Войди заново в разделе «Настройки».".to_string()
     } else {
         raw.to_string()
     }
