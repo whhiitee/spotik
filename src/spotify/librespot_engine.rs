@@ -95,7 +95,7 @@ impl EmbeddedSpotifyPlayer {
             ..Default::default()
         };
 
-        let mixer_fn = mixer::find(Some("softmixer")).context("SoftMixer unavailable")?;
+        let mixer_fn = mixer::find(None).context("Default SoftMixer unavailable")?;
         let mixer = mixer_fn(MixerConfig::default()).context("Failed to initialize mixer")?;
         let initial_vol = if muted {
             0
@@ -104,8 +104,8 @@ impl EmbeddedSpotifyPlayer {
         };
         mixer.set_volume(initial_vol);
 
-        let backend = audio_backend::find(Some("rodio".to_string()))
-            .context("Rodio audio backend unavailable")?;
+        let backend = audio_backend::find(None)
+            .context("Default Rodio audio backend unavailable")?;
 
         let player = Player::new(
             player_config,
@@ -216,5 +216,19 @@ impl EmbeddedSpotifyPlayer {
 
     pub fn shutdown(&self) {
         let _ = self.spirc.shutdown();
+    }
+}
+
+#[cfg(all(test, feature = "librespot"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_mixer_and_audio_backend_exist() {
+        assert!(mixer::find(None).is_some(), "default SoftMixer must exist");
+        assert!(
+            audio_backend::find(None).is_some(),
+            "default Rodio backend must exist"
+        );
     }
 }
