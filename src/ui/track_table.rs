@@ -1,4 +1,4 @@
-use egui::{Align, Color32, Layout, Rect, RichText, Sense, Ui, vec2};
+use egui::{Color32, Rect, RichText, Sense, Ui, vec2};
 
 use crate::cache::ArtworkCache;
 use crate::models::{SortColumn, Track, format_duration_ms};
@@ -64,16 +64,21 @@ pub fn show_track_table(
     let artist_w = rem_w * 0.28;
     let album_w = rem_w * 0.28;
 
-    // Header row
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        header_label(ui, "#", idx_w, false, SortColumn::Default, sort_col, sort_asc);
-        header_label(ui, "TITLE", title_w, true, SortColumn::Title, sort_col, sort_asc);
-        header_label(ui, "ARTIST", artist_w, true, SortColumn::Artist, sort_col, sort_asc);
-        header_label(ui, "ALBUM", album_w, true, SortColumn::Album, sort_col, sort_asc);
-        ui.add_space(like_w);
-        header_label(ui, "TIME", dur_w, true, SortColumn::Duration, sort_col, sort_asc);
-    });
+    // Header row — aligned using the exact same column x-coordinates as the data rows.
+    let (header_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+    let mut hx = header_rect.left() + 6.0;
+    let hcy = header_rect.center().y;
+
+    header_cell(ui, Rect::from_min_max(egui::pos2(hx, header_rect.top()), egui::pos2(hx + idx_w, header_rect.bottom())), "#", false, egui::Align2::CENTER_CENTER, SortColumn::Default, sort_col, sort_asc);
+    hx += idx_w + 6.0;
+    header_cell(ui, Rect::from_min_max(egui::pos2(hx, header_rect.top()), egui::pos2(hx + title_w, header_rect.bottom())), "TITLE", true, egui::Align2::LEFT_CENTER, SortColumn::Title, sort_col, sort_asc);
+    hx += title_w + 6.0;
+    header_cell(ui, Rect::from_min_max(egui::pos2(hx, header_rect.top()), egui::pos2(hx + artist_w, header_rect.bottom())), "ARTIST", true, egui::Align2::LEFT_CENTER, SortColumn::Artist, sort_col, sort_asc);
+    hx += artist_w + 6.0;
+    header_cell(ui, Rect::from_min_max(egui::pos2(hx, header_rect.top()), egui::pos2(hx + album_w, header_rect.bottom())), "ALBUM", true, egui::Align2::LEFT_CENTER, SortColumn::Album, sort_col, sort_asc);
+    hx += album_w + 6.0 + like_w + 6.0;
+    header_cell(ui, Rect::from_min_max(egui::pos2(hx, header_rect.top()), egui::pos2(hx + dur_w - 10.0, header_rect.bottom())), "TIME", true, egui::Align2::RIGHT_CENTER, SortColumn::Duration, sort_col, sort_asc);
+    let _ = hcy;
     ui.add_space(4.0);
     let sep_rect = ui.available_rect_before_wrap();
     ui.painter().line_segment(
@@ -270,11 +275,13 @@ pub fn show_track_table(
     action
 }
 
-fn header_label(
+#[allow(clippy::too_many_arguments)]
+fn header_cell(
     ui: &mut Ui,
+    rect: Rect,
     label: &str,
-    width: f32,
     sortable: bool,
+    align: egui::Align2,
     col: SortColumn,
     active_col: &mut SortColumn,
     sort_asc: &mut bool,
@@ -289,25 +296,41 @@ fn header_label(
         label.to_string()
     };
 
-    ui.allocate_ui_with_layout(vec2(width, 20.0), Layout::left_to_right(Align::Center), |ui| {
-        let color = if sortable && *active_col == col {
-            PALETTE.text_primary
+    let resp = if sortable {
+        ui.interact(rect, ui.scope_id().with(("hdr", label)), Sense::click())
+    } else {
+        ui.interact(rect, ui.scope_id().with(("hdr", label)), Sense::hover())
+    };
+
+    let color = if sortable && *active_col == col {
+        PALETTE.text_primary
+    } else if sortable && resp.hovered() {
+        PALETTE.text_secondary
+    } else {
+        PALETTE.text_muted
+    };
+
+    let anchor = match align {
+        egui::Align2::LEFT_CENTER => egui::pos2(rect.left(), rect.center().y),
+        egui::Align2::RIGHT_CENTER => egui::pos2(rect.right(), rect.center().y),
+        _ => rect.center(),
+    };
+    ui.painter().text(
+        anchor,
+        align,
+        text,
+        egui::FontId::proportional(10.5),
+        color,
+    );
+
+    if sortable && resp.clicked() {
+        if *active_col == col {
+            *sort_asc = !*sort_asc;
         } else {
-            PALETTE.text_muted
-        };
-        let r = ui.add(
-            egui::Label::new(RichText::new(text).size(10.5).strong().color(color))
-                .sense(if sortable { Sense::click() } else { Sense::hover() }),
-        );
-        if sortable && r.clicked() {
-            if *active_col == col {
-                *sort_asc = !*sort_asc;
-            } else {
-                *active_col = col;
-                *sort_asc = true;
-            }
+            *active_col = col;
+            *sort_asc = true;
         }
-    });
+    }
 }
 
 fn draw_clipped_text(

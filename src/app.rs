@@ -67,6 +67,7 @@ enum AppEvent {
         result: Result<Option<UpdateInfo>, String>,
     },
     UpdateDownloaded(Result<PathBuf, String>),
+    SpotifyPlaybackError(String),
     Toast {
         message: String,
         is_error: bool,
@@ -595,12 +596,12 @@ impl SpotikApp {
                 self.smtc.set_playback(true, Some(Duration::ZERO));
                 self.rt.spawn(async move {
                     if let Err(e) = api.play_uris(uris, device_id.as_deref()).await {
-                        let _ = tx.send(AppEvent::Toast {
-                            message: format!(
-                                "Spotify playback requires an active Premium device: {e}"
-                            ),
-                            is_error: true,
-                        });
+                        let raw = e.to_string();
+                        let friendly = friendly_spotify_error(&raw);
+                        let _ = tx.send(AppEvent::SpotifyPlaybackError(friendly));
+                        if let Ok(d) = api.get_devices().await {
+                            let _ = tx.send(AppEvent::DevicesLoaded(d));
+                        }
                     }
                 });
             }
@@ -635,10 +636,9 @@ impl SpotikApp {
                         api.pause().await
                     };
                     if let Err(e) = res {
-                        let _ = tx.send(AppEvent::Toast {
-                            message: format!("Spotify control failed: {e}"),
-                            is_error: true,
-                        });
+                        let _ = tx.send(AppEvent::SpotifyPlaybackError(friendly_spotify_error(
+                            &e.to_string(),
+                        )));
                     }
                 });
             }
@@ -996,6 +996,12 @@ impl SpotikApp {
                             self.show_toast(format!("Update download failed: {err}"), true);
                         }
                     }
+                }
+                AppEvent::SpotifyPlaybackError(message) => {
+                    self.is_playing = false;
+                    self.smtc
+                        .set_playback(false, Some(Duration::from_millis(self.position_ms)));
+                    self.show_toast(message, true);
                 }
                 AppEvent::Toast { message, is_error } => self.show_toast(message, is_error),
             }
@@ -2611,6 +2617,11 @@ impl SpotikApp {
                             RichText::new("No active Spotify Connect devices found.")
                                 .color(PALETTE.text_muted),
                         );
+                        ui.label(
+                            RichText::new("Open Spotify on your PC or phone, then click Refresh.")
+                                .size(11.5)
+                                .color(PALETTE.text_secondary),
+                        );
                     } else {
                         for d in self.devices.clone() {
                             let label = format!("{} ({})", d.name, d.device_type);
@@ -2625,6 +2636,17 @@ impl SpotikApp {
                                     self.show_devices_popup = false;
                                 }
                             }
+                        }
+                    }
+                    ui.add_space(6.0);
+                    if ui.button("Refresh Devices").clicked() {
+                        if let Some(api) = self.spotify_api.clone() {
+                            let tx = self.event_tx.clone();
+                            self.rt.spawn(async move {
+                                if let Ok(d) = api.get_devices().await {
+                                    let _ = tx.send(AppEvent::DevicesLoaded(d));
+                                }
+                            });
                         }
                     }
                 });
@@ -2691,7 +2713,7 @@ impl SpotikApp {
                 });
         }
 
-        // Toast Notification
+        // Toast Notification (wide horizontal pill, never squeezed vertically)
         if let Some(ref toast) = self.toast {
             if Instant::now() >= toast.expires_at {
                 self.toast = None;
@@ -2702,18 +2724,22 @@ impl SpotikApp {
                     self.accent
                 };
                 egui::Area::new(egui::Id::unique("toast_area"))
-                    .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 18.0))
+                    .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 16.0))
                     .show(ctx, |ui| {
                         egui::Frame::NONE
                             .fill(PALETTE.bg_elevated)
                             .stroke(Stroke::new(1.0, color))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(14, 8))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::symmetric(16, 10))
                             .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(&toast.message)
-                                        .size(12.5)
-                                        .color(PALETTE.text_primary),
+                                ui.set_max_width(520.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&toast.message)
+                                            .size(12.5)
+                                            .color(PALETTE.text_primary),
+                                    )
+                                    .wrap(),
                                 );
                             });
                     });
@@ -2912,6 +2938,21 @@ fn sidebar_item(
         );
     }
     resp.on_hover_text(if compact { label } else { "" })
+}
+
+fn friendly_spotify_error(raw: &str) -> String {
+    if raw.contains("NO_ACTIVE_DEVICE") {
+        "No active Spotify device found. Open Spotify on your PC or phone, then click the Devices icon."
+            .to_string()
+    } else if raw.contains("PREMIUM_REQUIRED") {
+        "Spotify Premium is required to control playback via Spotify Connect.".to_string()
+    } else if raw.contains("403") {
+        "Spotify denied this action (check Premium status and app permissions).".to_string()
+    } else if raw.contains("401") {
+        "Spotify session expired. Please sign in again in Settings.".to_string()
+    } else {
+        raw.to_string()
+    }
 }
 
 fn section_card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
