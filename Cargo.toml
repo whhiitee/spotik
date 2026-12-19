@@ -1,6 +1,6 @@
 [package]
 name = "spotik"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 description = "Minimalist, high-performance native Spotify & local music client for Windows 11"
 license = "MIT"
@@ -49,10 +49,9 @@ reqwest = { version = "0.13.5", default-features = false, features = [
     "native-tls",
 ] }
 
-# Spotify protocol engine (librespot)
-librespot-core = { version = "0.8.0", optional = true }
-librespot-playback = { version = "0.8.0", optional = true }
-librespot-oauth = { version = "0.8.0", optional = true }
+# Spotify protocol engine (maintained librespot 0.9 fork)
+librespot-core = { package = "spotatui-librespot-core", version = "0.9.0", optional = true }
+librespot-playback = { package = "spotatui-librespot-playback", version = "0.9.0", optional = true }
 
 # Auth, security & utilities
 sha2 = "0.10"
@@ -91,10 +90,9 @@ windows-sys = { version = "0.60", features = [
 winresource = "0.1"
 
 [features]
-default = []
-# Enable embedded librespot Spotify Connect + direct streaming engine
-# (requires Premium account; compiles cleanly on Windows with Schannel)
-librespot = ["dep:librespot-core", "dep:librespot-playback", "dep:librespot-oauth"]
+default = ["librespot"]
+# Enable embedded librespot direct Spotify streaming engine (requires Premium)
+librespot = ["dep:librespot-core", "dep:librespot-playback"]
 
 [profile.release]
 opt-level = 3

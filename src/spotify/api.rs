@@ -39,6 +39,10 @@ impl SpotifyApiClient {
         }
     }
 
+    pub async fn current_access_token(&self) -> Result<String> {
+        self.valid_access_token().await
+    }
+
     async fn valid_access_token(&self) -> Result<String> {
         let mut guard = self.tokens.lock().await;
         if guard.is_expired() {

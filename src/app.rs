@@ -24,6 +24,8 @@ use crate::models::{
 use crate::smtc::{MediaKeyCommand, SmtcBridge};
 use crate::spotify::api::{RemotePlaybackState, SpotifyApiClient};
 use crate::spotify::auth::{login_pkce, redirect_uri};
+#[cfg(feature = "librespot")]
+use crate::spotify::librespot_engine::{EmbeddedSpotifyPlayer, LibrespotEvent};
 use crate::theme::{
     PALETTE, PLAYER_BAR_HEIGHT, SIDEBAR_WIDTH, SIDEBAR_WIDTH_COMPACT, apply_theme, blend,
     install_windows_fonts, with_alpha,
@@ -67,6 +69,12 @@ enum AppEvent {
         result: Result<Option<UpdateInfo>, String>,
     },
     UpdateDownloaded(Result<PathBuf, String>),
+    #[cfg(feature = "librespot")]
+    LibrespotReady(EmbeddedSpotifyPlayer),
+    #[cfg(feature = "librespot")]
+    LibrespotEvent(LibrespotEvent),
+    #[cfg(feature = "librespot")]
+    LibrespotFailed(String),
     SpotifyPlaybackError(String),
     Toast {
         message: String,
@@ -93,6 +101,12 @@ pub struct SpotikApp {
 
     // Audio & OS integration
     local_audio: LocalAudioEngine,
+    #[cfg(feature = "librespot")]
+    embedded_spotify: Option<EmbeddedSpotifyPlayer>,
+    #[cfg(feature = "librespot")]
+    embedded_connecting: bool,
+    #[cfg(feature = "librespot")]
+    embedded_active: bool,
     smtc: SmtcBridge,
     smtc_initialized: bool,
 
@@ -182,6 +196,12 @@ impl SpotikApp {
             event_tx,
             event_rx,
             local_audio,
+            #[cfg(feature = "librespot")]
+            embedded_spotify: None,
+            #[cfg(feature = "librespot")]
+            embedded_connecting: false,
+            #[cfg(feature = "librespot")]
+            embedded_active: false,
             smtc: SmtcBridge::new(false, None),
             smtc_initialized: false,
             queue: Vec::new(),
@@ -396,7 +416,57 @@ impl SpotikApp {
         self.recent_tracks.clear();
         self.devices.clear();
         self.using_remote_spotify = false;
+        #[cfg(feature = "librespot")]
+        {
+            if let Some(p) = self.embedded_spotify.take() {
+                p.stop();
+            }
+            self.embedded_connecting = false;
+            self.embedded_active = false;
+        }
         self.show_toast("Отключено от Spotify.", false);
+    }
+
+    #[cfg(feature = "librespot")]
+    fn connect_embedded_spotify(&mut self) {
+        if self.embedded_spotify.is_some() || self.embedded_connecting {
+            return;
+        }
+        let Some(api) = self.spotify_api.clone() else {
+            return;
+        };
+        self.embedded_connecting = true;
+        let quality = self.config.audio_quality;
+        let volume = self.config.volume;
+        let muted = self.config.muted;
+        let tx = self.event_tx.clone();
+        let (ls_tx, mut ls_rx) = mpsc::unbounded_channel();
+
+        let fwd_tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            while let Some(ev) = ls_rx.recv().await {
+                let _ = fwd_tx.send(AppEvent::LibrespotEvent(ev));
+            }
+        });
+
+        self.rt.spawn(async move {
+            match api.current_access_token().await {
+                Ok(token) => {
+                    match EmbeddedSpotifyPlayer::connect(token, quality, volume, muted, ls_tx).await
+                    {
+                        Ok(player) => {
+                            let _ = tx.send(AppEvent::LibrespotReady(player));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::LibrespotFailed(e.to_string()));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::LibrespotFailed(e.to_string()));
+                }
+            }
+        });
     }
 
     fn refresh_spotify_library(&mut self) {
@@ -559,6 +629,13 @@ impl SpotikApp {
         match &track.source {
             TrackSource::Local { path } => {
                 self.using_remote_spotify = false;
+                #[cfg(feature = "librespot")]
+                {
+                    if let Some(p) = &self.embedded_spotify {
+                        p.stop();
+                    }
+                    self.embedded_active = false;
+                }
                 if let Err(e) = self.local_audio.play_file(path) {
                     self.is_playing = false;
                     self.show_toast(format!("Playback failed: {e}"), true);
@@ -570,6 +647,38 @@ impl SpotikApp {
             }
             TrackSource::Spotify { uri, .. } => {
                 self.local_audio.stop();
+
+                // Prefer direct embedded librespot playback when not explicitly controlling a remote device.
+                #[cfg(feature = "librespot")]
+                if !self.using_remote_spotify {
+                    if let Some(player) = &self.embedded_spotify {
+                        if let Err(e) = player.play_uri(uri, 0) {
+                            self.is_playing = false;
+                            self.show_toast(format!("Ошибка воспроизведения: {e}"), true);
+                            return;
+                        }
+                        self.embedded_active = true;
+                        self.is_playing = true;
+                        self.smtc.set_metadata(Some(&track));
+                        self.smtc.set_playback(true, Some(Duration::ZERO));
+                        self.fetch_lyrics_for(&track);
+                        return;
+                    } else if self.embedded_connecting {
+                        self.show_toast(
+                            "Подключаю встроенный плеер Spotik, попробуй через пару секунд...",
+                            false,
+                        );
+                        return;
+                    } else if self.spotify_api.is_some() {
+                        self.connect_embedded_spotify();
+                        self.show_toast(
+                            "Запускаю встроенный плеер Spotik (без официального приложения)...",
+                            false,
+                        );
+                        return;
+                    }
+                }
+
                 let Some(api) = self.spotify_api.clone() else {
                     self.show_toast("Connect Spotify in Settings to play cloud tracks.", true);
                     return;
@@ -640,6 +749,23 @@ impl SpotikApp {
                 self.play_track_list(self.local_tracks.clone(), 0);
             } else if !self.liked_tracks.is_empty() {
                 self.play_track_list(self.liked_tracks.clone(), 0);
+            }
+            return;
+        }
+
+        #[cfg(feature = "librespot")]
+        if self.embedded_active {
+            if let Some(player) = &self.embedded_spotify {
+                if self.is_playing {
+                    player.pause();
+                    self.is_playing = false;
+                } else {
+                    player.resume();
+                    self.is_playing = true;
+                }
+                self.last_position_sync = Instant::now();
+                self.smtc
+                    .set_playback(self.is_playing, Some(Duration::from_millis(self.position_ms)));
             }
             return;
         }
@@ -760,6 +886,15 @@ impl SpotikApp {
                 });
             }
         } else {
+            #[cfg(feature = "librespot")]
+            if self.embedded_active {
+                if let Some(player) = &self.embedded_spotify {
+                    player.seek(clamped.min(u32::MAX as u64) as u32);
+                }
+                self.smtc
+                    .set_playback(self.is_playing, Some(Duration::from_millis(clamped)));
+                return;
+            }
             let _ = self.local_audio.seek(Duration::from_millis(clamped));
         }
         self.smtc
@@ -772,6 +907,10 @@ impl SpotikApp {
         self.config_dirty = true;
         self.local_audio
             .set_volume(self.config.volume, self.config.muted);
+        #[cfg(feature = "librespot")]
+        if let Some(player) = &self.embedded_spotify {
+            player.set_volume(self.config.volume, self.config.muted);
+        }
         if self.using_remote_spotify {
             if let Some(api) = self.spotify_api.clone() {
                 let pct = if muted {
@@ -885,6 +1024,8 @@ impl SpotikApp {
                     self.spotify_api = Some(api);
                     self.spotify_profile = Some(profile);
                     self.refresh_spotify_library();
+                    #[cfg(feature = "librespot")]
+                    self.connect_embedded_spotify();
                 }
                 AppEvent::SpotifyAuthError(err) => {
                     self.spotify_connecting = false;
@@ -1020,6 +1161,52 @@ impl SpotikApp {
                         }
                     }
                 }
+                #[cfg(feature = "librespot")]
+                AppEvent::LibrespotReady(player) => {
+                    self.embedded_connecting = false;
+                    self.embedded_spotify = Some(player);
+                    self.show_toast("Встроенный плеер Spotik готов (без Spotify)!", false);
+                }
+                #[cfg(feature = "librespot")]
+                AppEvent::LibrespotFailed(err) => {
+                    self.embedded_connecting = false;
+                    self.show_toast(format!("Встроенный плеер недоступен: {err}"), true);
+                }
+                #[cfg(feature = "librespot")]
+                AppEvent::LibrespotEvent(ev) => match ev {
+                    LibrespotEvent::Ready => {}
+                    LibrespotEvent::Playing { position_ms } => {
+                        if self.embedded_active {
+                            self.is_playing = true;
+                            self.position_ms = position_ms;
+                            self.last_position_sync = Instant::now();
+                            self.smtc
+                                .set_playback(true, Some(Duration::from_millis(position_ms)));
+                        }
+                    }
+                    LibrespotEvent::Paused { position_ms } => {
+                        if self.embedded_active {
+                            self.is_playing = false;
+                            self.position_ms = position_ms;
+                            self.last_position_sync = Instant::now();
+                            self.smtc
+                                .set_playback(false, Some(Duration::from_millis(position_ms)));
+                        }
+                    }
+                    LibrespotEvent::Stopped => {
+                        if self.embedded_active {
+                            self.is_playing = false;
+                        }
+                    }
+                    LibrespotEvent::EndOfTrack => {
+                        if self.embedded_active {
+                            self.next_track();
+                        }
+                    }
+                    LibrespotEvent::Error(msg) => {
+                        self.show_toast(msg, true);
+                    }
+                },
                 AppEvent::SpotifyPlaybackError(message) => {
                     self.is_playing = false;
                     self.smtc
@@ -1123,6 +1310,16 @@ impl SpotikApp {
     }
 
     fn update_playback_clock(&mut self) {
+        #[cfg(feature = "librespot")]
+        if self.embedded_active {
+            if self.is_playing {
+                let elapsed = self.last_position_sync.elapsed().as_millis() as u64;
+                self.position_ms = self.position_ms.saturating_add(elapsed);
+                self.last_position_sync = Instant::now();
+            }
+            return;
+        }
+
         if self.using_remote_spotify {
             if self.is_playing {
                 let elapsed = self.last_position_sync.elapsed().as_millis() as u64;
@@ -2625,15 +2822,33 @@ impl SpotikApp {
                 .resizable(false)
                 .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-20.0, -(PLAYER_BAR_HEIGHT + 12.0)))
                 .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new("Локальный вывод (WASAPI)")
-                            .strong()
-                            .color(if !self.using_remote_spotify {
-                                self.accent
+                    let embedded_label = {
+                        #[cfg(feature = "librespot")]
+                        {
+                            if self.embedded_spotify.is_some() {
+                                "Встроенный плеер Spotik (WASAPI) — готов"
+                            } else if self.embedded_connecting {
+                                "Встроенный плеер Spotik — подключение..."
                             } else {
-                                PALETTE.text_secondary
-                            }),
-                    );
+                                "Локальный вывод (WASAPI)"
+                            }
+                        }
+                        #[cfg(not(feature = "librespot"))]
+                        {
+                            "Локальный вывод (WASAPI)"
+                        }
+                    };
+                    if ui
+                        .selectable_label(!self.using_remote_spotify, embedded_label)
+                        .clicked()
+                    {
+                        self.using_remote_spotify = false;
+                        #[cfg(feature = "librespot")]
+                        if self.embedded_spotify.is_none() && self.spotify_api.is_some() {
+                            self.connect_embedded_spotify();
+                        }
+                        self.show_devices_popup = false;
+                    }
                     ui.separator();
                     if self.devices.is_empty() {
                         ui.label(
