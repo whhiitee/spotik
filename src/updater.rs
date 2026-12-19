@@ -106,8 +106,16 @@ pub async fn check_for_update(client: &reqwest::Client) -> Result<Option<UpdateI
 }
 
 /// Downloads the update installer to `%TEMP%`, verifies SHA-256 if available, and returns its path.
-pub async fn download_update(client: &reqwest::Client, info: &UpdateInfo) -> Result<PathBuf> {
-    let bytes = client
+pub async fn download_update(_client: &reqwest::Client, info: &UpdateInfo) -> Result<PathBuf> {
+    // Use a dedicated client with a generous download timeout so large installers
+    // never abort mid-stream due to the short API request timeout.
+    let dl_client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .context("Failed to initialize download client")?;
+
+    let bytes = dl_client
         .get(&info.installer_url)
         .header("User-Agent", format!("Spotik/{APP_VERSION}"))
         .send()
@@ -115,7 +123,8 @@ pub async fn download_update(client: &reqwest::Client, info: &UpdateInfo) -> Res
         .context("Failed to download update installer")?
         .error_for_status()?
         .bytes()
-        .await?;
+        .await
+        .context("Download interrupted while reading installer body")?;
 
     if bytes.is_empty() {
         bail!("Downloaded update file is empty");
@@ -123,7 +132,7 @@ pub async fn download_update(client: &reqwest::Client, info: &UpdateInfo) -> Res
 
     // Verify SHA-256 checksum when SHA256SUMS.txt is present in the release.
     if let Some(ref sums_url) = info.checksums_url {
-        if let Ok(resp) = client
+        if let Ok(resp) = dl_client
             .get(sums_url)
             .header("User-Agent", format!("Spotik/{APP_VERSION}"))
             .send()
