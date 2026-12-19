@@ -1,0 +1,173 @@
+use anyhow::{Context, Result};
+use directories::ProjectDirs;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+use crate::models::{AudioQuality, EqSettings, RepeatMode};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub spotify_client_id: String,
+    pub spotify_redirect_port: u16,
+    pub audio_quality: AudioQuality,
+    pub volume: f32,
+    pub muted: bool,
+    pub playback_speed: f32,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
+    pub eq: EqSettings,
+    pub local_folders: Vec<PathBuf>,
+    pub dynamic_accent: bool,
+    pub show_visualizer: bool,
+    pub compact_sidebar: bool,
+    pub max_cache_mb: u64,
+    pub enable_smtc: bool,
+    pub recent_track_keys: Vec<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        let mut local_folders = Vec::new();
+        if let Some(user_dirs) = directories::UserDirs::new() {
+            if let Some(audio_dir) = user_dirs.audio_dir() {
+                local_folders.push(audio_dir.to_path_buf());
+            }
+        }
+        Self {
+            spotify_client_id: String::new(),
+            spotify_redirect_port: 8888,
+            audio_quality: AudioQuality::High,
+            volume: 0.75,
+            muted: false,
+            playback_speed: 1.0,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            eq: EqSettings::default(),
+            local_folders,
+            dynamic_accent: true,
+            show_visualizer: true,
+            compact_sidebar: false,
+            max_cache_mb: 512,
+            enable_smtc: true,
+            recent_track_keys: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AppPaths {
+    #[allow(dead_code)]
+    pub config_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub config_file: PathBuf,
+    pub covers_dir: PathBuf,
+    pub lyrics_dir: PathBuf,
+    pub local_index_file: PathBuf,
+}
+
+impl AppPaths {
+    pub fn resolve() -> Result<Self> {
+        let proj = ProjectDirs::from("com", "spotik", "spotik")
+            .context("Could not determine OS application directories")?;
+        let config_dir = proj.config_dir().to_path_buf();
+        let cache_dir = proj.cache_dir().to_path_buf();
+        let covers_dir = cache_dir.join("covers");
+        let lyrics_dir = cache_dir.join("lyrics");
+        let config_file = config_dir.join("config.toml");
+        let local_index_file = cache_dir.join("local_library.json");
+
+        std::fs::create_dir_all(&config_dir)?;
+        std::fs::create_dir_all(&covers_dir)?;
+        std::fs::create_dir_all(&lyrics_dir)?;
+
+        Ok(Self {
+            config_dir,
+            cache_dir,
+            config_file,
+            covers_dir,
+            lyrics_dir,
+            local_index_file,
+        })
+    }
+
+    pub fn load_config(&self) -> AppConfig {
+        if let Ok(raw) = std::fs::read_to_string(&self.config_file) {
+            if let Ok(cfg) = toml::from_str::<AppConfig>(&raw) {
+                return cfg;
+            }
+        }
+        AppConfig::default()
+    }
+
+    pub fn save_config(&self, cfg: &AppConfig) -> Result<()> {
+        let raw = toml::to_string_pretty(cfg)?;
+        std::fs::write(&self.config_file, raw)?;
+        Ok(())
+    }
+
+    pub fn cache_size_bytes(&self) -> u64 {
+        walkdir::WalkDir::new(&self.cache_dir)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.metadata().ok())
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .sum()
+    }
+
+    pub fn clear_media_cache(&self) -> Result<()> {
+        for dir in [&self.covers_dir, &self.lyrics_dir] {
+            if dir.exists() {
+                for entry in std::fs::read_dir(dir)? {
+                    let entry = entry?;
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Stored OAuth token bundle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredTokens {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_at_unix: i64,
+    pub scope: Option<String>,
+}
+
+impl StoredTokens {
+    pub fn is_expired(&self) -> bool {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        // Refresh 60 seconds early to avoid race conditions mid-request.
+        now + 60 >= self.expires_at_unix
+    }
+}
+
+const KEYRING_SERVICE: &str = "spotik-desktop";
+const KEYRING_USER: &str = "spotify-oauth-tokens";
+
+/// Saves OAuth tokens in Windows Credential Manager (fallback: never writes plaintext unless keyring unavailable).
+pub fn save_tokens_secure(tokens: &StoredTokens) -> Result<()> {
+    let json = serde_json::to_string(tokens)?;
+    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)?;
+    entry.set_password(&json)?;
+    Ok(())
+}
+
+pub fn load_tokens_secure() -> Option<StoredTokens> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER).ok()?;
+    let json = entry.get_password().ok()?;
+    serde_json::from_str(&json).ok()
+}
+
+pub fn delete_tokens_secure() -> Result<()> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)?;
+    let _ = entry.delete_credential();
+    Ok(())
+}

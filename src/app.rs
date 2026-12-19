@@ -1,0 +1,2735 @@
+use egui::{
+    Align, Color32, CornerRadius, Key, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, pos2,
+    vec2,
+};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
+
+use crate::audio::LocalAudioEngine;
+use crate::audio::local::{load_local_index, save_local_index, scan_folders};
+use crate::cache::{ArtworkCache, DecodedArtwork, load_artwork_async};
+use crate::config::{
+    AppConfig, AppPaths, delete_tokens_secure, load_tokens_secure, save_tokens_secure,
+};
+use crate::lyrics::fetch_lyrics;
+use crate::models::{
+    AppView, AudioQuality, EQ_BAND_LABELS, EqSettings, LyricsData, PlaylistSummary, RepeatMode,
+    SearchResults, SortColumn, SpotifyDevice, SpotifyUserProfile, Track, TrackSource,
+    format_duration_ms,
+};
+use crate::smtc::{MediaKeyCommand, SmtcBridge};
+use crate::spotify::api::{RemotePlaybackState, SpotifyApiClient};
+use crate::spotify::auth::{login_pkce, redirect_uri};
+use crate::theme::{
+    PALETTE, PLAYER_BAR_HEIGHT, SIDEBAR_WIDTH, SIDEBAR_WIDTH_COMPACT, apply_theme, blend,
+    with_alpha,
+};
+use crate::ui::icons::{Icon, draw_icon, icon_button, placeholder_art};
+use crate::ui::track_table::{TrackAction, show_track_table};
+
+enum AppEvent {
+    SpotifyConnected {
+        api: SpotifyApiClient,
+        profile: SpotifyUserProfile,
+    },
+    SpotifyAuthError(String),
+    PlaylistsLoaded(Vec<PlaylistSummary>),
+    LikedTracksLoaded(Vec<Track>),
+    RecentTracksLoaded(Vec<Track>),
+    PlaylistTracksLoaded {
+        id: String,
+        tracks: Vec<Track>,
+    },
+    AlbumTracksLoaded {
+        id: String,
+        cover_url: Option<String>,
+        tracks: Vec<Track>,
+    },
+    SearchCompleted(SearchResults),
+    DevicesLoaded(Vec<SpotifyDevice>),
+    RemoteStateUpdated(Option<RemotePlaybackState>),
+    ArtworkDecoded {
+        key: String,
+        art: Option<DecodedArtwork>,
+    },
+    LyricsLoaded {
+        track_key: String,
+        lyrics: Option<LyricsData>,
+    },
+    LocalScanFinished(Vec<Track>),
+    Toast {
+        message: String,
+        is_error: bool,
+    },
+}
+
+struct Toast {
+    message: String,
+    is_error: bool,
+    expires_at: Instant,
+}
+
+pub struct SpotikApp {
+    rt: Arc<Runtime>,
+    http: reqwest::Client,
+    paths: AppPaths,
+    config: AppConfig,
+    accent: Color32,
+    target_accent: Color32,
+
+    event_tx: mpsc::UnboundedSender<AppEvent>,
+    event_rx: mpsc::UnboundedReceiver<AppEvent>,
+
+    // Audio & OS integration
+    local_audio: LocalAudioEngine,
+    smtc: SmtcBridge,
+    smtc_initialized: bool,
+
+    // Playback state
+    queue: Vec<Track>,
+    queue_index: Option<usize>,
+    is_playing: bool,
+    position_ms: u64,
+    last_position_sync: Instant,
+    using_remote_spotify: bool,
+    seeking_preview_ms: Option<u64>,
+
+    // Spotify state
+    spotify_api: Option<SpotifyApiClient>,
+    spotify_profile: Option<SpotifyUserProfile>,
+    spotify_connecting: bool,
+    playlists: Vec<PlaylistSummary>,
+    liked_tracks: Vec<Track>,
+    recent_tracks: Vec<Track>,
+    devices: Vec<SpotifyDevice>,
+    active_playlist_tracks: Vec<Track>,
+    active_album_tracks: Vec<Track>,
+    active_album_cover: Option<String>,
+    last_remote_poll: Instant,
+
+    // Local library
+    local_tracks: Vec<Track>,
+    local_scanning: bool,
+    new_folder_input: String,
+    local_filter: String,
+    local_liked_keys: HashSet<String>,
+
+    // Search & Command Palette
+    search_input: String,
+    search_results: SearchResults,
+    search_dirty_at: Option<Instant>,
+    search_loading: bool,
+    show_palette: bool,
+    palette_query: String,
+
+    // Lyrics & Caches
+    artwork: ArtworkCache,
+    lyrics: Option<LyricsData>,
+    lyrics_loading: bool,
+    lyrics_track_key: Option<String>,
+
+    // UI state
+    view: AppView,
+    sort_col: SortColumn,
+    sort_asc: bool,
+    show_eq_popup: bool,
+    show_devices_popup: bool,
+    toast: Option<Toast>,
+    config_dirty: bool,
+}
+
+impl SpotikApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, rt: Arc<Runtime>, paths: AppPaths) -> Self {
+        let config = paths.load_config();
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let local_audio =
+            LocalAudioEngine::new(config.volume, config.muted, config.playback_speed, &config.eq);
+        let local_tracks = load_local_index(&paths.local_index_file);
+
+        let accent = PALETTE.accent_default;
+        apply_theme(&cc.egui_ctx, accent);
+
+        let mut app = Self {
+            rt,
+            http,
+            paths,
+            config,
+            accent,
+            target_accent: accent,
+            event_tx,
+            event_rx,
+            local_audio,
+            smtc: SmtcBridge::new(false, None),
+            smtc_initialized: false,
+            queue: Vec::new(),
+            queue_index: None,
+            is_playing: false,
+            position_ms: 0,
+            last_position_sync: Instant::now(),
+            using_remote_spotify: false,
+            seeking_preview_ms: None,
+            spotify_api: None,
+            spotify_profile: None,
+            spotify_connecting: false,
+            playlists: Vec::new(),
+            liked_tracks: Vec::new(),
+            recent_tracks: Vec::new(),
+            devices: Vec::new(),
+            active_playlist_tracks: Vec::new(),
+            active_album_tracks: Vec::new(),
+            active_album_cover: None,
+            last_remote_poll: Instant::now(),
+            local_tracks,
+            local_scanning: false,
+            new_folder_input: String::new(),
+            local_filter: String::new(),
+            local_liked_keys: HashSet::new(),
+            search_input: String::new(),
+            search_results: SearchResults::default(),
+            search_dirty_at: None,
+            search_loading: false,
+            show_palette: false,
+            palette_query: String::new(),
+            artwork: ArtworkCache::default(),
+            lyrics: None,
+            lyrics_loading: false,
+            lyrics_track_key: None,
+            view: AppView::Home,
+            sort_col: SortColumn::Default,
+            sort_asc: true,
+            show_eq_popup: false,
+            show_devices_popup: false,
+            toast: None,
+            config_dirty: false,
+        };
+
+        // Apply Windows 11 dark titlebar & rounded corners via DWM.
+        app.apply_windows11_chrome(cc);
+
+        // Auto-reconnect Spotify if tokens exist in Windows Credential Manager.
+        if !app.config.spotify_client_id.trim().is_empty() {
+            if let Some(tokens) = load_tokens_secure() {
+                app.connect_with_tokens(tokens);
+            }
+        }
+
+        // Auto-scan local library in background if empty and folders exist.
+        if app.local_tracks.is_empty() && !app.config.local_folders.is_empty() {
+            app.start_local_scan();
+        }
+
+        app
+    }
+
+    #[cfg(windows)]
+    fn apply_windows11_chrome(&mut self, cc: &eframe::CreationContext<'_>) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::Graphics::Dwm::{
+            DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
+        };
+
+        if let Ok(handle) = cc.window_handle() {
+            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                let hwnd = win32.hwnd.get() as *mut std::ffi::c_void;
+                unsafe {
+                    let dark: i32 = 1;
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                        &dark as *const _ as *const _,
+                        std::mem::size_of::<i32>() as u32,
+                    );
+                    let corner: i32 = 2; // DWMWCP_ROUND
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                        &corner as *const _ as *const _,
+                        std::mem::size_of::<i32>() as u32,
+                    );
+                }
+                if self.config.enable_smtc {
+                    self.smtc = SmtcBridge::new(true, Some(hwnd));
+                }
+                self.smtc_initialized = true;
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn apply_windows11_chrome(&mut self, _cc: &eframe::CreationContext<'_>) {
+        self.smtc_initialized = true;
+    }
+
+    fn current_track(&self) -> Option<&Track> {
+        let idx = self.queue_index?;
+        self.queue.get(idx)
+    }
+
+    fn show_toast(&mut self, message: impl Into<String>, is_error: bool) {
+        self.toast = Some(Toast {
+            message: message.into(),
+            is_error,
+            expires_at: Instant::now() + Duration::from_secs(if is_error { 5 } else { 3 }),
+        });
+    }
+
+    fn connect_with_tokens(&mut self, tokens: crate::config::StoredTokens) {
+        let api = SpotifyApiClient::new(
+            self.http.clone(),
+            self.config.spotify_client_id.clone(),
+            tokens,
+        );
+        let tx = self.event_tx.clone();
+        self.spotify_connecting = true;
+        self.rt.spawn(async move {
+            match api.get_me().await {
+                Ok(profile) => {
+                    let _ = tx.send(AppEvent::SpotifyConnected { api, profile });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::SpotifyAuthError(e.to_string()));
+                }
+            }
+        });
+    }
+
+    fn start_spotify_login(&mut self) {
+        let client_id = self.config.spotify_client_id.trim().to_string();
+        if client_id.is_empty() {
+            self.show_toast("Enter your Spotify Client ID in Settings first.", true);
+            return;
+        }
+        let port = self.config.spotify_redirect_port;
+        let http = self.http.clone();
+        let tx = self.event_tx.clone();
+        self.spotify_connecting = true;
+        self.show_toast("Opening browser for Spotify sign-in...", false);
+
+        self.rt.spawn(async move {
+            match login_pkce(&http, &client_id, port).await {
+                Ok(tokens) => {
+                    let _ = save_tokens_secure(&tokens);
+                    let api = SpotifyApiClient::new(http, client_id, tokens);
+                    match api.get_me().await {
+                        Ok(profile) => {
+                            let _ = tx.send(AppEvent::SpotifyConnected { api, profile });
+                        }
+                        Err(e) => {
+                            let _ = tx.send(AppEvent::SpotifyAuthError(e.to_string()));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::SpotifyAuthError(e.to_string()));
+                }
+            }
+        });
+    }
+
+    fn logout_spotify(&mut self) {
+        let _ = delete_tokens_secure();
+        self.spotify_api = None;
+        self.spotify_profile = None;
+        self.playlists.clear();
+        self.liked_tracks.clear();
+        self.recent_tracks.clear();
+        self.devices.clear();
+        self.using_remote_spotify = false;
+        self.show_toast("Disconnected from Spotify.", false);
+    }
+
+    fn refresh_spotify_library(&mut self) {
+        let Some(api) = self.spotify_api.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            if let Ok(p) = api.get_playlists().await {
+                let _ = tx.send(AppEvent::PlaylistsLoaded(p));
+            }
+            if let Ok(liked) = api.get_saved_tracks(100).await {
+                let _ = tx.send(AppEvent::LikedTracksLoaded(liked));
+            }
+            if let Ok(recent) = api.get_recently_played().await {
+                let _ = tx.send(AppEvent::RecentTracksLoaded(recent));
+            }
+            if let Ok(devices) = api.get_devices().await {
+                let _ = tx.send(AppEvent::DevicesLoaded(devices));
+            }
+        });
+    }
+
+    fn load_playlist(&mut self, id: String, name: String) {
+        self.view = AppView::Playlist {
+            id: id.clone(),
+            name,
+        };
+        self.active_playlist_tracks.clear();
+        self.sort_col = SortColumn::Default;
+        let Some(api) = self.spotify_api.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            match api.get_playlist_tracks(&id).await {
+                Ok(tracks) => {
+                    let _ = tx.send(AppEvent::PlaylistTracksLoaded { id, tracks });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Toast {
+                        message: format!("Failed to load playlist: {e}"),
+                        is_error: true,
+                    });
+                }
+            }
+        });
+    }
+
+    fn load_album(&mut self, id: String, name: String) {
+        self.view = AppView::Album {
+            id: id.clone(),
+            name,
+        };
+        self.active_album_tracks.clear();
+        self.active_album_cover = None;
+        self.sort_col = SortColumn::Default;
+        let Some(api) = self.spotify_api.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            match api.get_album_tracks(&id).await {
+                Ok((cover_url, tracks)) => {
+                    let _ = tx.send(AppEvent::AlbumTracksLoaded {
+                        id,
+                        cover_url,
+                        tracks,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Toast {
+                        message: format!("Failed to load album: {e}"),
+                        is_error: true,
+                    });
+                }
+            }
+        });
+    }
+
+    fn start_local_scan(&mut self) {
+        if self.local_scanning {
+            return;
+        }
+        self.local_scanning = true;
+        let folders = self.config.local_folders.clone();
+        let covers_dir = self.paths.covers_dir.clone();
+        let index_file = self.paths.local_index_file.clone();
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            let tracks = tokio::task::spawn_blocking(move || {
+                let scanned = scan_folders(&folders, &covers_dir);
+                let _ = save_local_index(&index_file, &scanned);
+                scanned
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(AppEvent::LocalScanFinished(tracks));
+        });
+    }
+
+    fn trigger_search(&mut self, query: String) {
+        let q = query.trim().to_string();
+        if q.is_empty() {
+            self.search_results = SearchResults::default();
+            self.search_loading = false;
+            return;
+        }
+        let Some(api) = self.spotify_api.clone() else {
+            self.search_results = SearchResults {
+                query: q,
+                ..Default::default()
+            };
+            self.search_loading = false;
+            return;
+        };
+        self.search_loading = true;
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            match api.search(&q).await {
+                Ok(res) => {
+                    let _ = tx.send(AppEvent::SearchCompleted(res));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::Toast {
+                        message: format!("Search error: {e}"),
+                        is_error: true,
+                    });
+                }
+            }
+        });
+    }
+
+    fn play_track_list(&mut self, list: Vec<Track>, start_index: usize) {
+        if list.is_empty() || start_index >= list.len() {
+            return;
+        }
+        self.queue = list;
+        self.queue_index = Some(start_index);
+        self.play_current_queue_item();
+    }
+
+    fn play_current_queue_item(&mut self) {
+        let Some(track) = self.current_track().cloned() else {
+            return;
+        };
+
+        // Record recent history
+        let key = track.key();
+        self.config.recent_track_keys.retain(|k| k != &key);
+        self.config.recent_track_keys.insert(0, key);
+        self.config.recent_track_keys.truncate(30);
+        self.config_dirty = true;
+
+        self.position_ms = 0;
+        self.last_position_sync = Instant::now();
+        self.lyrics = None;
+        self.lyrics_track_key = None;
+
+        match &track.source {
+            TrackSource::Local { path } => {
+                self.using_remote_spotify = false;
+                if let Err(e) = self.local_audio.play_file(path) {
+                    self.is_playing = false;
+                    self.show_toast(format!("Playback failed: {e}"), true);
+                    return;
+                }
+                self.is_playing = true;
+                self.smtc.set_metadata(Some(&track));
+                self.smtc.set_playback(true, Some(Duration::ZERO));
+            }
+            TrackSource::Spotify { uri, .. } => {
+                self.local_audio.stop();
+                let Some(api) = self.spotify_api.clone() else {
+                    self.show_toast("Connect Spotify in Settings to play cloud tracks.", true);
+                    return;
+                };
+                self.using_remote_spotify = true;
+                let device_id = self
+                    .devices
+                    .iter()
+                    .find(|d| d.is_active)
+                    .or_else(|| self.devices.first())
+                    .and_then(|d| d.id.clone());
+
+                let mut uris = vec![uri.clone()];
+                if let Some(idx) = self.queue_index {
+                    for next_t in self.queue.iter().skip(idx + 1).take(30) {
+                        if let TrackSource::Spotify { uri: u, .. } = &next_t.source {
+                            uris.push(u.clone());
+                        }
+                    }
+                }
+
+                let tx = self.event_tx.clone();
+                self.is_playing = true;
+                self.smtc.set_metadata(Some(&track));
+                self.smtc.set_playback(true, Some(Duration::ZERO));
+                self.rt.spawn(async move {
+                    if let Err(e) = api.play_uris(uris, device_id.as_deref()).await {
+                        let _ = tx.send(AppEvent::Toast {
+                            message: format!(
+                                "Spotify playback requires an active Premium device: {e}"
+                            ),
+                            is_error: true,
+                        });
+                    }
+                });
+            }
+        }
+
+        // Automatically fetch synced lyrics in background.
+        self.fetch_lyrics_for(&track);
+    }
+
+    fn toggle_play_pause(&mut self) {
+        if self.current_track().is_none() {
+            if !self.local_tracks.is_empty() {
+                self.play_track_list(self.local_tracks.clone(), 0);
+            } else if !self.liked_tracks.is_empty() {
+                self.play_track_list(self.liked_tracks.clone(), 0);
+            }
+            return;
+        }
+
+        if self.using_remote_spotify {
+            if let Some(api) = self.spotify_api.clone() {
+                let target_play = !self.is_playing;
+                self.is_playing = target_play;
+                self.last_position_sync = Instant::now();
+                self.smtc
+                    .set_playback(self.is_playing, Some(Duration::from_millis(self.position_ms)));
+                let tx = self.event_tx.clone();
+                self.rt.spawn(async move {
+                    let res = if target_play {
+                        api.resume().await
+                    } else {
+                        api.pause().await
+                    };
+                    if let Err(e) = res {
+                        let _ = tx.send(AppEvent::Toast {
+                            message: format!("Spotify control failed: {e}"),
+                            is_error: true,
+                        });
+                    }
+                });
+            }
+        } else {
+            if self.is_playing {
+                self.local_audio.pause();
+                self.is_playing = false;
+            } else {
+                self.local_audio.resume();
+                self.is_playing = true;
+            }
+            self.smtc
+                .set_playback(self.is_playing, Some(self.local_audio.position()));
+        }
+    }
+
+    fn next_track(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
+        if self.using_remote_spotify {
+            if let Some(api) = self.spotify_api.clone() {
+                self.rt.spawn(async move {
+                    let _ = api.next().await;
+                });
+                self.last_remote_poll = Instant::now() - Duration::from_secs(10);
+            }
+            return;
+        }
+
+        let Some(idx) = self.queue_index else {
+            return;
+        };
+        let next_idx = if self.config.repeat == RepeatMode::One {
+            idx
+        } else if self.config.shuffle && self.queue.len() > 1 {
+            let mut r = rand::random_range(0..self.queue.len());
+            if r == idx {
+                r = (r + 1) % self.queue.len();
+            }
+            r
+        } else if idx + 1 < self.queue.len() {
+            idx + 1
+        } else if self.config.repeat == RepeatMode::All {
+            0
+        } else {
+            self.local_audio.stop();
+            self.is_playing = false;
+            self.position_ms = 0;
+            return;
+        };
+
+        self.queue_index = Some(next_idx);
+        self.play_current_queue_item();
+    }
+
+    fn prev_track(&mut self) {
+        if self.position_ms > 3_000 {
+            self.seek_to_ms(0);
+            return;
+        }
+        if self.using_remote_spotify {
+            if let Some(api) = self.spotify_api.clone() {
+                self.rt.spawn(async move {
+                    let _ = api.previous().await;
+                });
+                self.last_remote_poll = Instant::now() - Duration::from_secs(10);
+            }
+            return;
+        }
+        if let Some(idx) = self.queue_index {
+            let prev = if idx > 0 {
+                idx - 1
+            } else if self.config.repeat == RepeatMode::All {
+                self.queue.len().saturating_sub(1)
+            } else {
+                0
+            };
+            self.queue_index = Some(prev);
+            self.play_current_queue_item();
+        }
+    }
+
+    fn seek_to_ms(&mut self, target_ms: u64) {
+        let clamped = self
+            .current_track()
+            .map(|t| target_ms.min(t.duration_ms.max(target_ms)))
+            .unwrap_or(target_ms);
+        self.position_ms = clamped;
+        self.last_position_sync = Instant::now();
+
+        if self.using_remote_spotify {
+            if let Some(api) = self.spotify_api.clone() {
+                self.rt.spawn(async move {
+                    let _ = api.seek(clamped).await;
+                });
+            }
+        } else {
+            let _ = self.local_audio.seek(Duration::from_millis(clamped));
+        }
+        self.smtc
+            .set_playback(self.is_playing, Some(Duration::from_millis(clamped)));
+    }
+
+    fn set_volume(&mut self, vol: f32, muted: bool) {
+        self.config.volume = vol.clamp(0.0, 1.0);
+        self.config.muted = muted;
+        self.config_dirty = true;
+        self.local_audio
+            .set_volume(self.config.volume, self.config.muted);
+        if self.using_remote_spotify {
+            if let Some(api) = self.spotify_api.clone() {
+                let pct = if muted {
+                    0
+                } else {
+                    (self.config.volume * 100.0).round() as u32
+                };
+                self.rt.spawn(async move {
+                    let _ = api.set_volume(pct).await;
+                });
+            }
+        }
+    }
+
+    fn toggle_like(&mut self, track: Track) {
+        let key = track.key();
+        match &track.source {
+            TrackSource::Local { .. } => {
+                let now_liked = if self.local_liked_keys.contains(&key) {
+                    self.local_liked_keys.remove(&key);
+                    false
+                } else {
+                    self.local_liked_keys.insert(key.clone());
+                    true
+                };
+                for t in self.local_tracks.iter_mut() {
+                    if t.key() == key {
+                        t.liked = now_liked;
+                    }
+                }
+                for t in self.queue.iter_mut() {
+                    if t.key() == key {
+                        t.liked = now_liked;
+                    }
+                }
+            }
+            TrackSource::Spotify { id, .. } => {
+                let new_liked = !track.liked;
+                let id_owned = id.clone();
+                for list in [
+                    &mut self.liked_tracks,
+                    &mut self.active_playlist_tracks,
+                    &mut self.active_album_tracks,
+                    &mut self.queue,
+                ] {
+                    for t in list.iter_mut() {
+                        if t.key() == key {
+                            t.liked = new_liked;
+                        }
+                    }
+                }
+                if let Some(api) = self.spotify_api.clone() {
+                    let tx = self.event_tx.clone();
+                    self.rt.spawn(async move {
+                        if let Err(e) = api.set_track_liked(&id_owned, new_liked).await {
+                            let _ = tx.send(AppEvent::Toast {
+                                message: format!("Could not update liked track: {e}"),
+                                is_error: true,
+                            });
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    fn fetch_lyrics_for(&mut self, track: &Track) {
+        let key = track.key();
+        if self.lyrics_track_key.as_deref() == Some(&key) {
+            return;
+        }
+        self.lyrics_track_key = Some(key.clone());
+        self.lyrics_loading = true;
+        let http = self.http.clone();
+        let lyrics_dir = self.paths.lyrics_dir.clone();
+        let title = track.title.clone();
+        let artist = track.artist.clone();
+        let album = track.album.clone();
+        let dur = track.duration_ms;
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            let lyrics = fetch_lyrics(&http, &lyrics_dir, &key, &title, &artist, &album, dur)
+                .await
+                .ok()
+                .flatten();
+            let _ = tx.send(AppEvent::LyricsLoaded {
+                track_key: key,
+                lyrics,
+            });
+        });
+    }
+
+    fn dispatch_art_requests(&mut self, keys: Vec<String>) {
+        for key in keys {
+            let http = self.http.clone();
+            let covers_dir = self.paths.covers_dir.clone();
+            let tx = self.event_tx.clone();
+            self.rt.spawn(async move {
+                let art = load_artwork_async(&http, &covers_dir, &key).await;
+                let _ = tx.send(AppEvent::ArtworkDecoded { key, art });
+            });
+        }
+    }
+
+    fn process_events(&mut self, ctx: &egui::Context) {
+        while let Ok(ev) = self.event_rx.try_recv() {
+            match ev {
+                AppEvent::SpotifyConnected { api, profile } => {
+                    self.spotify_connecting = false;
+                    self.show_toast(format!("Connected as {}", profile.display_name), false);
+                    self.spotify_api = Some(api);
+                    self.spotify_profile = Some(profile);
+                    self.refresh_spotify_library();
+                }
+                AppEvent::SpotifyAuthError(err) => {
+                    self.spotify_connecting = false;
+                    self.show_toast(err, true);
+                }
+                AppEvent::PlaylistsLoaded(p) => self.playlists = p,
+                AppEvent::LikedTracksLoaded(t) => self.liked_tracks = t,
+                AppEvent::RecentTracksLoaded(t) => self.recent_tracks = t,
+                AppEvent::PlaylistTracksLoaded { id, tracks } => {
+                    if let AppView::Playlist { id: active_id, .. } = &self.view {
+                        if active_id == &id {
+                            self.active_playlist_tracks = tracks;
+                        }
+                    }
+                }
+                AppEvent::AlbumTracksLoaded {
+                    id,
+                    cover_url,
+                    tracks,
+                } => {
+                    if let AppView::Album { id: active_id, .. } = &self.view {
+                        if active_id == &id {
+                            self.active_album_cover = cover_url;
+                            self.active_album_tracks = tracks;
+                        }
+                    }
+                }
+                AppEvent::SearchCompleted(res) => {
+                    self.search_loading = false;
+                    self.search_results = res;
+                }
+                AppEvent::DevicesLoaded(d) => self.devices = d,
+                AppEvent::RemoteStateUpdated(state_opt) => {
+                    if self.using_remote_spotify {
+                        if let Some(st) = state_opt {
+                            self.is_playing = st.is_playing;
+                            self.position_ms = st.progress_ms;
+                            self.config.shuffle = st.shuffle;
+                            self.config.repeat = st.repeat;
+                            if let Some(dev) = st.device {
+                                if let Some(existing) = self
+                                    .devices
+                                    .iter_mut()
+                                    .find(|d| d.id.is_some() && d.id == dev.id)
+                                {
+                                    existing.is_active = dev.is_active;
+                                    existing.volume_percent = dev.volume_percent;
+                                }
+                            }
+                            self.last_position_sync = Instant::now();
+                            if let Some(remote_track) = st.track {
+                                let changed = self
+                                    .current_track()
+                                    .map(|c| c.key() != remote_track.key())
+                                    .unwrap_or(true);
+                                if changed {
+                                    self.smtc.set_metadata(Some(&remote_track));
+                                    self.fetch_lyrics_for(&remote_track);
+                                    if let Some(idx) = self.queue_index {
+                                        if idx < self.queue.len() {
+                                            self.queue[idx] = remote_track;
+                                        }
+                                    } else {
+                                        self.queue = vec![remote_track];
+                                        self.queue_index = Some(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                AppEvent::ArtworkDecoded { key, art } => {
+                    if let Some(decoded) = art {
+                        self.artwork.insert(ctx, decoded);
+                    } else {
+                        self.artwork.mark_failed(&key);
+                    }
+                }
+                AppEvent::LyricsLoaded { track_key, lyrics } => {
+                    if self.lyrics_track_key.as_deref() == Some(&track_key) {
+                        self.lyrics = lyrics;
+                        self.lyrics_loading = false;
+                    }
+                }
+                AppEvent::LocalScanFinished(mut tracks) => {
+                    for t in &mut tracks {
+                        if self.local_liked_keys.contains(&t.key()) {
+                            t.liked = true;
+                        }
+                    }
+                    let count = tracks.len();
+                    self.local_tracks = tracks;
+                    self.local_scanning = false;
+                    self.show_toast(format!("Indexed {count} local tracks"), false);
+                }
+                AppEvent::Toast { message, is_error } => self.show_toast(message, is_error),
+            }
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let typing = ctx.egui_wants_keyboard_input();
+
+        let (ctrl_k, esc, space, left, right, ctrl_left, ctrl_right, ctrl_up, ctrl_down, m, l, q) =
+            ctx.input(|i| {
+                (
+                    i.modifiers.ctrl && i.key_pressed(Key::K),
+                    i.key_pressed(Key::Escape),
+                    i.key_pressed(Key::Space),
+                    i.key_pressed(Key::ArrowLeft) && !i.modifiers.ctrl,
+                    i.key_pressed(Key::ArrowRight) && !i.modifiers.ctrl,
+                    i.key_pressed(Key::ArrowLeft) && i.modifiers.ctrl,
+                    i.key_pressed(Key::ArrowRight) && i.modifiers.ctrl,
+                    i.key_pressed(Key::ArrowUp) && i.modifiers.ctrl,
+                    i.key_pressed(Key::ArrowDown) && i.modifiers.ctrl,
+                    i.key_pressed(Key::M) && !i.modifiers.ctrl,
+                    i.key_pressed(Key::L) && !i.modifiers.ctrl,
+                    i.key_pressed(Key::Q) && !i.modifiers.ctrl,
+                )
+            });
+
+        if ctrl_k {
+            self.show_palette = !self.show_palette;
+            self.palette_query.clear();
+            return;
+        }
+        if esc {
+            self.show_palette = false;
+            self.show_eq_popup = false;
+            self.show_devices_popup = false;
+            return;
+        }
+        if typing {
+            return;
+        }
+        if space {
+            self.toggle_play_pause();
+        } else if left {
+            self.seek_to_ms(self.position_ms.saturating_sub(5_000));
+        } else if right {
+            self.seek_to_ms(self.position_ms.saturating_add(5_000));
+        } else if ctrl_left {
+            self.prev_track();
+        } else if ctrl_right {
+            self.next_track();
+        } else if ctrl_up {
+            self.set_volume(self.config.volume + 0.05, false);
+        } else if ctrl_down {
+            self.set_volume(self.config.volume - 0.05, false);
+        } else if m {
+            self.set_volume(self.config.volume, !self.config.muted);
+        } else if l {
+            self.view = if self.view == AppView::Lyrics {
+                AppView::Home
+            } else {
+                AppView::Lyrics
+            };
+        } else if q {
+            self.view = if self.view == AppView::Queue {
+                AppView::Home
+            } else {
+                AppView::Queue
+            };
+        }
+    }
+
+    fn poll_smtc(&mut self) {
+        for cmd in self.smtc.poll_commands() {
+            match cmd {
+                MediaKeyCommand::Play => {
+                    if !self.is_playing {
+                        self.toggle_play_pause();
+                    }
+                }
+                MediaKeyCommand::Pause => {
+                    if self.is_playing {
+                        self.toggle_play_pause();
+                    }
+                }
+                MediaKeyCommand::Toggle => self.toggle_play_pause(),
+                MediaKeyCommand::Next => self.next_track(),
+                MediaKeyCommand::Previous => self.prev_track(),
+                MediaKeyCommand::Stop => {
+                    self.local_audio.stop();
+                    self.is_playing = false;
+                }
+                MediaKeyCommand::SetPosition(d) => self.seek_to_ms(d.as_millis() as u64),
+            }
+        }
+    }
+
+    fn update_playback_clock(&mut self) {
+        if self.using_remote_spotify {
+            if self.is_playing {
+                let elapsed = self.last_position_sync.elapsed().as_millis() as u64;
+                self.position_ms = self.position_ms.saturating_add(elapsed);
+                self.last_position_sync = Instant::now();
+            }
+            if self.last_remote_poll.elapsed() >= Duration::from_secs(3) {
+                self.last_remote_poll = Instant::now();
+                if let Some(api) = self.spotify_api.clone() {
+                    let tx = self.event_tx.clone();
+                    self.rt.spawn(async move {
+                        if let Ok(state) = api.get_playback_state().await {
+                            let _ = tx.send(AppEvent::RemoteStateUpdated(state));
+                        }
+                    });
+                }
+            }
+        } else if self.is_playing {
+            self.position_ms = self.local_audio.position().as_millis() as u64;
+            if self.local_audio.is_finished() {
+                self.next_track();
+            }
+        } else {
+            self.local_audio.decay_spectrum();
+        }
+    }
+
+    fn update_dynamic_accent(&mut self, ctx: &egui::Context) {
+        let desired = if self.config.dynamic_accent {
+            if let Some(key) = self.current_track().and_then(|t| t.cover_cache_key()) {
+                if let Some((_, c)) = self.artwork.get(&key) {
+                    c
+                } else {
+                    PALETTE.accent_default
+                }
+            } else {
+                PALETTE.accent_default
+            }
+        } else {
+            PALETTE.accent_default
+        };
+
+        self.target_accent = desired;
+        let next = blend(self.accent, self.target_accent, 0.14);
+        if next != self.accent {
+            self.accent = next;
+            apply_theme(ctx, self.accent);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // UI Panels
+    // ------------------------------------------------------------------
+
+    fn draw_sidebar(&mut self, ui: &mut Ui) {
+        let compact = self.config.compact_sidebar;
+        let active_accent = self.accent;
+
+        ui.add_space(6.0);
+        // Brand row + collapse toggle
+        ui.horizontal(|ui| {
+            if !compact {
+                let dot_rect = ui.allocate_space(vec2(10.0, 10.0)).1;
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 4.5, active_accent);
+                ui.label(
+                    RichText::new("Spotik")
+                        .size(16.5)
+                        .strong()
+                        .color(PALETTE.text_primary),
+                );
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_button(
+                    ui,
+                    26.0,
+                    Icon::SidebarToggle,
+                    PALETTE.text_secondary,
+                    "Toggle compact sidebar",
+                )
+                .clicked()
+                {
+                    self.config.compact_sidebar = !self.config.compact_sidebar;
+                    self.config_dirty = true;
+                }
+            });
+        });
+
+        ui.add_space(12.0);
+
+        let nav_items = [
+            (AppView::Home, "Home", Icon::Home),
+            (AppView::Search, "Search", Icon::Search),
+            (AppView::LikedSongs, "Liked Songs", Icon::Heart { filled: true }),
+            (AppView::LocalMusic, "Local Music", Icon::Folder),
+            (AppView::Lyrics, "Lyrics", Icon::Lyrics),
+            (AppView::Queue, "Queue", Icon::Queue),
+            (AppView::Settings, "Settings", Icon::Settings),
+        ];
+
+        for (target, label, icon) in nav_items {
+            let active = self.view == target;
+            if sidebar_item(ui, compact, active, icon, label, active_accent).clicked() {
+                self.view = target;
+                self.sort_col = SortColumn::Default;
+            }
+        }
+
+        if !compact && !self.playlists.is_empty() {
+            ui.add_space(14.0);
+            ui.label(
+                RichText::new("PLAYLISTS")
+                    .size(10.5)
+                    .strong()
+                    .color(PALETTE.text_muted),
+            );
+            ui.add_space(4.0);
+
+            egui::ScrollArea::vertical()
+                .id_salt("sidebar_playlists")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let playlists_snapshot = self.playlists.clone();
+                    for pl in playlists_snapshot {
+                        let active = matches!(&self.view, AppView::Playlist { id, .. } if id == &pl.id);
+                        let resp = ui.add(
+                            egui::Button::new(
+                                RichText::new(&pl.name).size(12.5).color(if active {
+                                    active_accent
+                                } else {
+                                    PALETTE.text_secondary
+                                }),
+                            )
+                            .fill(if active {
+                                with_alpha(active_accent, 22)
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .frame(true)
+                            .min_size(vec2(ui.available_width(), 28.0)),
+                        );
+                        if resp.clicked() {
+                            self.load_playlist(pl.id, pl.name);
+                        }
+                    }
+                });
+        }
+    }
+
+    fn draw_main_content(&mut self, ui: &mut Ui, requested_art: &mut Vec<String>) {
+        match self.view.clone() {
+            AppView::Home => self.draw_home(ui, requested_art),
+            AppView::LikedSongs => self.draw_liked(ui, requested_art),
+            AppView::LocalMusic => self.draw_local_music(ui, requested_art),
+            AppView::Search => self.draw_search(ui, requested_art),
+            AppView::Playlist { name, .. } => self.draw_playlist_view(ui, &name, requested_art),
+            AppView::Album { name, .. } => self.draw_album_view(ui, &name, requested_art),
+            AppView::Lyrics => self.draw_lyrics_view(ui),
+            AppView::Queue => self.draw_queue_view(ui),
+            AppView::Settings => self.draw_settings_view(ui),
+        }
+    }
+
+    fn draw_home(&mut self, ui: &mut Ui, requested_art: &mut Vec<String>) {
+        // Minimalist hero header with accent tint
+        let header_rect = ui.available_rect_before_wrap();
+        let hero_h = 84.0;
+        let bg_rect = Rect::from_min_size(header_rect.min, vec2(header_rect.width(), hero_h));
+        ui.painter().rect_filled(
+            bg_rect,
+            10.0,
+            blend(PALETTE.bg_surface, self.accent, 0.14),
+        );
+        ui.painter().rect_stroke(
+            bg_rect,
+            10.0,
+            Stroke::new(1.0, PALETTE.border_subtle),
+            egui::StrokeKind::Inside,
+        );
+
+        ui.allocate_ui_with_layout(vec2(header_rect.width(), hero_h), Layout::left_to_right(Align::Center), |ui| {
+            ui.add_space(20.0);
+            ui.vertical(|ui| {
+                ui.add_space(16.0);
+                let greeting = match &self.spotify_profile {
+                    Some(p) => format!("Welcome back, {}", p.display_name),
+                    None => "Your Music, Zero Bloat".to_string(),
+                };
+                ui.label(
+                    RichText::new(greeting)
+                        .size(22.0)
+                        .strong()
+                        .color(PALETTE.text_primary),
+                );
+                let sub = format!(
+                    "{} local tracks indexed  ·  {} Spotify tracks synced",
+                    self.local_tracks.len(),
+                    self.liked_tracks.len()
+                );
+                ui.label(RichText::new(sub).size(12.5).color(PALETTE.text_secondary));
+            });
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(18.0);
+                if self.spotify_api.is_none() {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Connect Spotify").color(Color32::BLACK).strong(),
+                            )
+                            .fill(self.accent)
+                            .corner_radius(16.0),
+                        )
+                        .clicked()
+                    {
+                        self.view = AppView::Settings;
+                    }
+                }
+                if ui.button("Command Palette (Ctrl+K)").clicked() {
+                    self.show_palette = true;
+                    self.palette_query.clear();
+                }
+            });
+        });
+
+        ui.add_space(18.0);
+
+        if !self.recent_tracks.is_empty() {
+            ui.label(
+                RichText::new("RECENTLY PLAYED")
+                    .size(11.0)
+                    .strong()
+                    .color(PALETTE.text_muted),
+            );
+            ui.add_space(6.0);
+            let tracks = self.recent_tracks.clone();
+            let current_key = self.current_track().map(|t| t.key());
+            if let Some(act) = show_track_table(
+                ui,
+                &tracks,
+                current_key.as_deref(),
+                self.is_playing,
+                self.accent,
+                &mut self.sort_col,
+                &mut self.sort_asc,
+                &mut self.artwork,
+                requested_art,
+            ) {
+                self.handle_track_action(act, tracks);
+            }
+        } else if !self.local_tracks.is_empty() {
+            ui.label(
+                RichText::new("FROM YOUR LOCAL LIBRARY")
+                    .size(11.0)
+                    .strong()
+                    .color(PALETTE.text_muted),
+            );
+            ui.add_space(6.0);
+            let tracks = self.local_tracks.iter().take(50).cloned().collect::<Vec<_>>();
+            let current_key = self.current_track().map(|t| t.key());
+            if let Some(act) = show_track_table(
+                ui,
+                &tracks,
+                current_key.as_deref(),
+                self.is_playing,
+                self.accent,
+                &mut self.sort_col,
+                &mut self.sort_asc,
+                &mut self.artwork,
+                requested_art,
+            ) {
+                self.handle_track_action(act, tracks);
+            }
+        } else {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    RichText::new("Start listening in seconds")
+                        .size(18.0)
+                        .strong()
+                        .color(PALETTE.text_primary),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(
+                        "Connect your Spotify account or add a local music folder (FLAC, MP3, OGG, M4A, WAV).",
+                    )
+                    .color(PALETTE.text_secondary),
+                );
+                ui.add_space(16.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Open Settings").clicked() {
+                        self.view = AppView::Settings;
+                    }
+                    if ui.button("Scan Music Folder").clicked() {
+                        self.start_local_scan();
+                    }
+                });
+            });
+        }
+    }
+
+    fn draw_liked(&mut self, ui: &mut Ui, requested_art: &mut Vec<String>) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Liked Songs").size(24.0).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Refresh").clicked() {
+                    self.refresh_spotify_library();
+                }
+                if !self.liked_tracks.is_empty()
+                    && ui
+                        .add(
+                            egui::Button::new(RichText::new("Play All").color(Color32::BLACK).strong())
+                                .fill(self.accent)
+                                .corner_radius(16.0),
+                        )
+                        .clicked()
+                {
+                    let list = self.liked_tracks.clone();
+                    self.play_track_list(list, 0);
+                }
+            });
+        });
+        ui.add_space(10.0);
+
+        if self.spotify_api.is_none() {
+            ui.label(
+                RichText::new("Sign in to Spotify in Settings to sync your Liked Songs.")
+                    .color(PALETTE.text_secondary),
+            );
+            return;
+        }
+
+        let tracks = self.liked_tracks.clone();
+        let current_key = self.current_track().map(|t| t.key());
+        if let Some(act) = show_track_table(
+            ui,
+            &tracks,
+            current_key.as_deref(),
+            self.is_playing,
+            self.accent,
+            &mut self.sort_col,
+            &mut self.sort_asc,
+            &mut self.artwork,
+            requested_art,
+        ) {
+            self.handle_track_action(act, tracks);
+        }
+    }
+
+    fn draw_local_music(&mut self, ui: &mut Ui, requested_art: &mut Vec<String>) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Local Music").size(24.0).strong());
+            ui.label(
+                RichText::new(format!("{} tracks", self.local_tracks.len()))
+                    .size(12.5)
+                    .color(PALETTE.text_muted),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let scan_label = if self.local_scanning {
+                    "Scanning..."
+                } else {
+                    "Rescan Folders"
+                };
+                if ui
+                    .add_enabled(!self.local_scanning, egui::Button::new(scan_label))
+                    .clicked()
+                {
+                    self.start_local_scan();
+                }
+                if !self.local_tracks.is_empty()
+                    && ui
+                        .add(
+                            egui::Button::new(RichText::new("Play All").color(Color32::BLACK).strong())
+                                .fill(self.accent)
+                                .corner_radius(16.0),
+                        )
+                        .clicked()
+                {
+                    let list = self.local_tracks.clone();
+                    self.play_track_list(list, 0);
+                }
+            });
+        });
+
+        ui.add_space(8.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.local_filter)
+                .hint_text("Filter local tracks by title, artist, or album...")
+                .desired_width(360.0),
+        );
+        ui.add_space(8.0);
+
+        let filter_l = self.local_filter.trim().to_lowercase();
+        let tracks: Vec<Track> = if filter_l.is_empty() {
+            self.local_tracks.clone()
+        } else {
+            self.local_tracks
+                .iter()
+                .filter(|t| {
+                    t.title.to_lowercase().contains(&filter_l)
+                        || t.artist.to_lowercase().contains(&filter_l)
+                        || t.album.to_lowercase().contains(&filter_l)
+                })
+                .cloned()
+                .collect()
+        };
+
+        let current_key = self.current_track().map(|t| t.key());
+        if let Some(act) = show_track_table(
+            ui,
+            &tracks,
+            current_key.as_deref(),
+            self.is_playing,
+            self.accent,
+            &mut self.sort_col,
+            &mut self.sort_asc,
+            &mut self.artwork,
+            requested_art,
+        ) {
+            self.handle_track_action(act, tracks);
+        }
+    }
+
+    fn draw_search(&mut self, ui: &mut Ui, requested_art: &mut Vec<String>) {
+        ui.label(RichText::new("Search").size(24.0).strong());
+        ui.add_space(8.0);
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut self.search_input)
+                .hint_text("Search tracks, artists, albums (Spotify + Local)...")
+                .desired_width(ui.available_width().min(520.0)),
+        );
+        if resp.changed() {
+            self.search_dirty_at = Some(Instant::now() + Duration::from_millis(320));
+        }
+
+        if self.search_loading {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Searching...").color(PALETTE.text_muted));
+        }
+
+        let q_l = self.search_input.trim().to_lowercase();
+        let mut combined = self.search_results.tracks.clone();
+        if !q_l.is_empty() {
+            for lt in &self.local_tracks {
+                if lt.title.to_lowercase().contains(&q_l)
+                    || lt.artist.to_lowercase().contains(&q_l)
+                    || lt.album.to_lowercase().contains(&q_l)
+                {
+                    combined.push(lt.clone());
+                }
+            }
+        }
+
+        if !self.search_results.albums.is_empty() {
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("ALBUMS")
+                    .size(11.0)
+                    .strong()
+                    .color(PALETTE.text_muted),
+            );
+            ui.add_space(4.0);
+            egui::ScrollArea::horizontal()
+                .id_salt("search_albums")
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let albums = self.search_results.albums.clone();
+                        for alb in albums {
+                            let card = ui.add(
+                                egui::Button::new(format!("{}\n{}", alb.name, alb.artist))
+                                    .min_size(vec2(150.0, 52.0)),
+                            );
+                            if card.clicked() {
+                                self.load_album(alb.id, alb.name);
+                            }
+                        }
+                    });
+                });
+        }
+
+        ui.add_space(14.0);
+        let current_key = self.current_track().map(|t| t.key());
+        if let Some(act) = show_track_table(
+            ui,
+            &combined,
+            current_key.as_deref(),
+            self.is_playing,
+            self.accent,
+            &mut self.sort_col,
+            &mut self.sort_asc,
+            &mut self.artwork,
+            requested_art,
+        ) {
+            self.handle_track_action(act, combined);
+        }
+    }
+
+    fn draw_playlist_view(&mut self, ui: &mut Ui, name: &str, requested_art: &mut Vec<String>) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(name).size(24.0).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !self.active_playlist_tracks.is_empty()
+                    && ui
+                        .add(
+                            egui::Button::new(RichText::new("Play All").color(Color32::BLACK).strong())
+                                .fill(self.accent)
+                                .corner_radius(16.0),
+                        )
+                        .clicked()
+                {
+                    let list = self.active_playlist_tracks.clone();
+                    self.play_track_list(list, 0);
+                }
+            });
+        });
+        ui.add_space(10.0);
+        let tracks = self.active_playlist_tracks.clone();
+        let current_key = self.current_track().map(|t| t.key());
+        if let Some(act) = show_track_table(
+            ui,
+            &tracks,
+            current_key.as_deref(),
+            self.is_playing,
+            self.accent,
+            &mut self.sort_col,
+            &mut self.sort_asc,
+            &mut self.artwork,
+            requested_art,
+        ) {
+            self.handle_track_action(act, tracks);
+        }
+    }
+
+    fn draw_album_view(&mut self, ui: &mut Ui, name: &str, requested_art: &mut Vec<String>) {
+        ui.horizontal(|ui| {
+            if let Some(key) = self.active_album_cover.clone() {
+                let (rect, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
+                if let Some((tex, _)) = self.artwork.get(&key) {
+                    ui.painter().image(
+                        tex.id(),
+                        rect,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                } else {
+                    placeholder_art(ui, rect, PALETTE.bg_elevated);
+                    if self.artwork.should_request(&key) {
+                        requested_art.push(key);
+                    }
+                }
+            }
+            ui.vertical(|ui| {
+                ui.label(RichText::new(name).size(24.0).strong());
+                ui.label(
+                    RichText::new(format!("{} tracks", self.active_album_tracks.len()))
+                        .color(PALETTE.text_muted),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !self.active_album_tracks.is_empty()
+                    && ui
+                        .add(
+                            egui::Button::new(RichText::new("Play Album").color(Color32::BLACK).strong())
+                                .fill(self.accent)
+                                .corner_radius(16.0),
+                        )
+                        .clicked()
+                {
+                    let list = self.active_album_tracks.clone();
+                    self.play_track_list(list, 0);
+                }
+            });
+        });
+        ui.add_space(10.0);
+        let tracks = self.active_album_tracks.clone();
+        let current_key = self.current_track().map(|t| t.key());
+        if let Some(act) = show_track_table(
+            ui,
+            &tracks,
+            current_key.as_deref(),
+            self.is_playing,
+            self.accent,
+            &mut self.sort_col,
+            &mut self.sort_asc,
+            &mut self.artwork,
+            requested_art,
+        ) {
+            self.handle_track_action(act, tracks);
+        }
+    }
+
+    fn draw_lyrics_view(&mut self, ui: &mut Ui) {
+        let Some(track) = self.current_track().cloned() else {
+            ui.centered_and_justified(|ui| {
+                ui.label(
+                    RichText::new("Play any track to view synchronized lyrics")
+                        .size(16.0)
+                        .color(PALETTE.text_secondary),
+                );
+            });
+            return;
+        };
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&track.title).size(22.0).strong());
+            ui.label(
+                RichText::new(format!("— {}", track.artist))
+                    .size(16.0)
+                    .color(PALETTE.text_secondary),
+            );
+            if let Some(ref l) = self.lyrics {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(&l.source).size(11.0).color(PALETTE.text_muted));
+                });
+            }
+        });
+        ui.add_space(14.0);
+
+        if self.lyrics_loading {
+            ui.label(RichText::new("Fetching lyrics from LRCLIB...").color(PALETTE.text_muted));
+            return;
+        }
+
+        let Some(lyrics) = self.lyrics.clone() else {
+            ui.vertical_centered(|ui| {
+                ui.add_space(60.0);
+                ui.label(
+                    RichText::new("No lyrics found for this track.")
+                        .size(16.0)
+                        .color(PALETTE.text_secondary),
+                );
+                ui.add_space(10.0);
+                if ui.button("Retry").clicked() {
+                    self.lyrics_track_key = None;
+                    self.fetch_lyrics_for(&track);
+                }
+            });
+            return;
+        };
+
+        let active_idx = lyrics.active_line_index(self.position_ms);
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(20.0);
+                if lyrics.is_synced() {
+                    for (i, line) in lyrics.synced.iter().enumerate() {
+                        let is_active = active_idx == Some(i);
+                        let color = if is_active {
+                            self.accent
+                        } else if active_idx.map(|a| i < a).unwrap_or(false) {
+                            PALETTE.text_muted
+                        } else {
+                            PALETTE.text_secondary
+                        };
+                        let size = if is_active { 24.0 } else { 18.0 };
+                        let r = ui.add(
+                            egui::Label::new(
+                                RichText::new(&line.text)
+                                    .size(size)
+                                    .strong()
+                                    .color(color),
+                            )
+                            .sense(Sense::click()),
+                        );
+                        if r.clicked() {
+                            self.seek_to_ms(line.time_ms);
+                        }
+                        if is_active {
+                            r.scroll_to_me(Some(Align::Center));
+                        }
+                        ui.add_space(10.0);
+                    }
+                } else {
+                    for line in lyrics.plain.lines() {
+                        ui.label(
+                            RichText::new(line)
+                                .size(17.0)
+                                .color(PALETTE.text_secondary),
+                        );
+                        ui.add_space(4.0);
+                    }
+                }
+                ui.add_space(80.0);
+            });
+    }
+
+    fn draw_queue_view(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Queue").size(24.0).strong());
+            ui.label(
+                RichText::new(format!("{} tracks", self.queue.len()))
+                    .color(PALETTE.text_muted),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Clear Queue").clicked() {
+                    self.local_audio.stop();
+                    self.queue.clear();
+                    self.queue_index = None;
+                    self.is_playing = false;
+                }
+            });
+        });
+        ui.add_space(12.0);
+
+        if self.queue.is_empty() {
+            ui.label(RichText::new("Your queue is empty.").color(PALETTE.text_secondary));
+            return;
+        }
+
+        let mut play_idx = None;
+        let mut remove_idx = None;
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (i, t) in self.queue.iter().enumerate() {
+                    let is_current = self.queue_index == Some(i);
+                    ui.horizontal(|ui| {
+                        let color = if is_current {
+                            self.accent
+                        } else {
+                            PALETTE.text_primary
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("{} — {}", t.title, t.artist))
+                                        .color(color),
+                                )
+                                .fill(if is_current {
+                                    with_alpha(self.accent, 22)
+                                } else {
+                                    PALETTE.bg_surface
+                                })
+                                .min_size(vec2(ui.available_width() - 96.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            play_idx = Some(i);
+                        }
+                        ui.label(
+                            RichText::new(format_duration_ms(t.duration_ms))
+                                .monospace()
+                                .size(11.5)
+                                .color(PALETTE.text_muted),
+                        );
+                        if ui.small_button("x").clicked() {
+                            remove_idx = Some(i);
+                        }
+                    });
+                }
+            });
+
+        if let Some(i) = play_idx {
+            self.queue_index = Some(i);
+            self.play_current_queue_item();
+        }
+        if let Some(i) = remove_idx {
+            self.queue.remove(i);
+            if let Some(cur) = self.queue_index {
+                if i < cur {
+                    self.queue_index = Some(cur - 1);
+                } else if i == cur {
+                    self.queue_index = if self.queue.is_empty() {
+                        None
+                    } else {
+                        Some(cur.min(self.queue.len() - 1))
+                    };
+                }
+            }
+        }
+    }
+
+    fn draw_settings_view(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("Settings").size(24.0).strong());
+        ui.add_space(12.0);
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Spotify Account Card
+                section_card(ui, "Spotify Account", |ui| {
+                    if let Some(profile) = self.spotify_profile.clone() {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("Signed in as {}", profile.display_name))
+                                    .strong()
+                                    .color(self.accent),
+                            );
+                            if let Some(prod) = profile.product {
+                                ui.label(
+                                    RichText::new(format!("({prod})")).color(PALETTE.text_muted),
+                                );
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button("Sign Out").clicked() {
+                                    self.logout_spotify();
+                                }
+                                if ui.button("Sync Library").clicked() {
+                                    self.refresh_spotify_library();
+                                }
+                            });
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "Create a Spotify Developer App (Premium required in Dev Mode) and add this Redirect URI:",
+                            )
+                            .size(12.0)
+                            .color(PALETTE.text_secondary),
+                        );
+                        ui.code(redirect_uri(self.config.spotify_redirect_port));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Client ID:");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.config.spotify_client_id)
+                                        .desired_width(320.0)
+                                        .hint_text("Paste your Spotify Client ID"),
+                                )
+                                .changed()
+                            {
+                                self.config_dirty = true;
+                            }
+                        });
+                        ui.add_space(6.0);
+                        if ui
+                            .add_enabled(
+                                !self.spotify_connecting,
+                                egui::Button::new(
+                                    RichText::new(if self.spotify_connecting {
+                                        "Waiting for browser..."
+                                    } else {
+                                        "Sign in with Spotify (PKCE)"
+                                    })
+                                    .color(Color32::BLACK)
+                                    .strong(),
+                                )
+                                .fill(self.accent),
+                            )
+                            .clicked()
+                        {
+                            self.start_spotify_login();
+                        }
+                    }
+                });
+
+                ui.add_space(12.0);
+
+                // Local Music Folders
+                section_card(ui, "Local Music Folders", |ui| {
+                    let mut remove_idx = None;
+                    for (i, folder) in self.config.local_folders.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(folder.to_string_lossy().to_string());
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.small_button("Remove").clicked() {
+                                    remove_idx = Some(i);
+                                }
+                            });
+                        });
+                    }
+                    if let Some(i) = remove_idx {
+                        self.config.local_folders.remove(i);
+                        self.config_dirty = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_folder_input)
+                                .desired_width(320.0)
+                                .hint_text(r"C:\Users\...\Music"),
+                        );
+                        if ui.button("Add Folder").clicked() {
+                            let p = PathBuf::from(self.new_folder_input.trim());
+                            if p.exists() && p.is_dir() && !self.config.local_folders.contains(&p) {
+                                self.config.local_folders.push(p);
+                                self.new_folder_input.clear();
+                                self.config_dirty = true;
+                                self.start_local_scan();
+                            } else {
+                                self.show_toast("Please enter an existing directory path.", true);
+                            }
+                        }
+                        if ui.button("Rescan").clicked() {
+                            self.start_local_scan();
+                        }
+                    });
+                });
+
+                ui.add_space(12.0);
+
+                // Audio & Appearance
+                section_card(ui, "Audio & Interface", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Streaming Quality:");
+                        egui::ComboBox::from_id_salt("audio_quality")
+                            .selected_text(self.config.audio_quality.label())
+                            .show_ui(ui, |ui| {
+                                for q in AudioQuality::all() {
+                                    if ui
+                                        .selectable_value(
+                                            &mut self.config.audio_quality,
+                                            q,
+                                            q.label(),
+                                        )
+                                        .changed()
+                                    {
+                                        self.config_dirty = true;
+                                    }
+                                }
+                            });
+                    });
+                    if ui
+                        .checkbox(
+                            &mut self.config.dynamic_accent,
+                            "Dynamic accent color from album artwork",
+                        )
+                        .changed()
+                    {
+                        self.config_dirty = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.config.show_visualizer,
+                            "Show minimalist audio visualizer",
+                        )
+                        .changed()
+                    {
+                        self.config_dirty = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.config.enable_smtc,
+                            "Windows 11 media keys & SMTC integration",
+                        )
+                        .changed()
+                    {
+                        self.config_dirty = true;
+                    }
+                });
+
+                ui.add_space(12.0);
+
+                // Cache & Storage
+                section_card(ui, "Cache & Storage", |ui| {
+                    let cache_mb = self.paths.cache_size_bytes() as f64 / (1024.0 * 1024.0);
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Media cache size: {cache_mb:.1} MB"));
+                        if ui.button("Clear Cache").clicked() {
+                            let _ = self.paths.clear_media_cache();
+                            self.artwork.clear();
+                            self.show_toast("Media cache cleared.", false);
+                        }
+                    });
+                    ui.label(
+                        RichText::new(format!("Config: {}", self.paths.config_file.display()))
+                            .size(11.0)
+                            .color(PALETTE.text_muted),
+                    );
+                });
+
+                ui.add_space(12.0);
+
+                // Keyboard Shortcuts reference
+                section_card(ui, "Keyboard Shortcuts", |ui| {
+                    for (k, d) in [
+                        ("Space", "Play / Pause"),
+                        ("Ctrl + K", "Open Command Palette"),
+                        ("Left / Right", "Seek ±5 seconds"),
+                        ("Ctrl + Left / Right", "Previous / Next track"),
+                        ("Ctrl + Up / Down", "Volume ±5%"),
+                        ("M", "Mute / Unmute"),
+                        ("L", "Toggle Synchronized Lyrics"),
+                        ("Q", "Toggle Queue"),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(k).monospace().strong().color(self.accent));
+                            ui.label(RichText::new(d).color(PALETTE.text_secondary));
+                        });
+                    }
+                });
+            });
+    }
+
+    fn draw_player_bar(&mut self, ui: &mut Ui, requested_art: &mut Vec<String>) {
+        let total_w = ui.available_width();
+        let left_w = (total_w * 0.28).clamp(180.0, 320.0);
+        let right_w = (total_w * 0.26).clamp(190.0, 300.0);
+        let center_w = (total_w - left_w - right_w - 24.0).max(200.0);
+
+        ui.horizontal_centered(|ui| {
+            // LEFT: Artwork + Track info + Like
+            ui.allocate_ui_with_layout(
+                vec2(left_w, PLAYER_BAR_HEIGHT - 12.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    let art_rect = ui.allocate_space(vec2(52.0, 52.0)).1;
+                    if let Some(track) = self.current_track().cloned() {
+                        if let Some(key) = track.cover_cache_key() {
+                            if let Some((tex, _)) = self.artwork.get(&key) {
+                                ui.painter().image(
+                                    tex.id(),
+                                    art_rect,
+                                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            } else {
+                                placeholder_art(ui, art_rect, PALETTE.bg_elevated);
+                                if self.artwork.should_request(&key) {
+                                    requested_art.push(key);
+                                }
+                            }
+                        } else {
+                            placeholder_art(ui, art_rect, PALETTE.bg_elevated);
+                        }
+
+                        ui.add_space(6.0);
+                        ui.vertical(|ui| {
+                            ui.set_max_width(left_w - 102.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&track.title)
+                                        .size(13.5)
+                                        .strong()
+                                        .color(PALETTE.text_primary),
+                                )
+                                .truncate(),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&track.artist)
+                                        .size(12.0)
+                                        .color(PALETTE.text_secondary),
+                                )
+                                .truncate(),
+                            );
+                        });
+                        if icon_button(
+                            ui,
+                            28.0,
+                            Icon::Heart {
+                                filled: track.liked,
+                            },
+                            if track.liked {
+                                self.accent
+                            } else {
+                                PALETTE.text_muted
+                            },
+                            "Like / Unlike",
+                        )
+                        .clicked()
+                        {
+                            self.toggle_like(track);
+                        }
+                    } else {
+                        placeholder_art(ui, art_rect, PALETTE.bg_elevated);
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Nothing playing").color(PALETTE.text_muted));
+                    }
+                },
+            );
+
+            // CENTER: Transport controls + interactive seek bar
+            ui.allocate_ui_with_layout(
+                vec2(center_w, PLAYER_BAR_HEIGHT - 12.0),
+                Layout::top_down(Align::Center),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        let pad = ((center_w - 200.0) * 0.5).max(0.0);
+                        ui.add_space(pad);
+
+                        if icon_button(
+                            ui,
+                            28.0,
+                            Icon::Shuffle,
+                            if self.config.shuffle {
+                                self.accent
+                            } else {
+                                PALETTE.text_muted
+                            },
+                            "Shuffle",
+                        )
+                        .clicked()
+                        {
+                            self.config.shuffle = !self.config.shuffle;
+                            self.config_dirty = true;
+                            if self.using_remote_spotify {
+                                if let Some(api) = self.spotify_api.clone() {
+                                    let s = self.config.shuffle;
+                                    self.rt.spawn(async move {
+                                        let _ = api.set_shuffle(s).await;
+                                    });
+                                }
+                            }
+                        }
+
+                        if icon_button(
+                            ui,
+                            30.0,
+                            Icon::Prev,
+                            PALETTE.text_secondary,
+                            "Previous (Ctrl+Left)",
+                        )
+                        .clicked()
+                        {
+                            self.prev_track();
+                        }
+
+                        // Primary Play/Pause pill
+                        let (pp_rect, pp_resp) =
+                            ui.allocate_exact_size(vec2(38.0, 38.0), Sense::click());
+                        let pp_bg = if pp_resp.hovered() {
+                            blend(self.accent, Color32::WHITE, 0.16)
+                        } else {
+                            self.accent
+                        };
+                        ui.painter().circle_filled(pp_rect.center(), 18.0, pp_bg);
+                        draw_icon(
+                            ui,
+                            pp_rect.shrink(9.5),
+                            if self.is_playing {
+                                Icon::Pause
+                            } else {
+                                Icon::Play
+                            },
+                            Color32::from_rgb(10, 10, 12),
+                        );
+                        if pp_resp.clicked() {
+                            self.toggle_play_pause();
+                        }
+
+                        if icon_button(
+                            ui,
+                            30.0,
+                            Icon::Next,
+                            PALETTE.text_secondary,
+                            "Next (Ctrl+Right)",
+                        )
+                        .clicked()
+                        {
+                            self.next_track();
+                        }
+
+                        let rep_icon = if self.config.repeat == RepeatMode::One {
+                            Icon::RepeatOne
+                        } else {
+                            Icon::Repeat
+                        };
+                        if icon_button(
+                            ui,
+                            28.0,
+                            rep_icon,
+                            if self.config.repeat != RepeatMode::Off {
+                                self.accent
+                            } else {
+                                PALETTE.text_muted
+                            },
+                            "Repeat",
+                        )
+                        .clicked()
+                        {
+                            self.config.repeat = self.config.repeat.cycle();
+                            self.config_dirty = true;
+                            if self.using_remote_spotify {
+                                if let Some(api) = self.spotify_api.clone() {
+                                    let r = self.config.repeat;
+                                    self.rt.spawn(async move {
+                                        let _ = api.set_repeat(r).await;
+                                    });
+                                }
+                            }
+                        }
+                    });
+
+                    // Seek bar row
+                    let duration_ms = self
+                        .current_track()
+                        .map(|t| t.duration_ms)
+                        .unwrap_or(0)
+                        .max(1);
+                    let display_ms = self.seeking_preview_ms.unwrap_or(self.position_ms).min(duration_ms);
+                    let progress = display_ms as f32 / duration_ms as f32;
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format_duration_ms(display_ms))
+                                .monospace()
+                                .size(10.5)
+                                .color(PALETTE.text_muted),
+                        );
+
+                        let bar_w = (center_w - 92.0).max(80.0);
+                        let (bar_rect, bar_resp) =
+                            ui.allocate_exact_size(vec2(bar_w, 16.0), Sense::click_and_drag());
+                        let track_h = 4.0;
+                        let track_rect = Rect::from_center_size(
+                            bar_rect.center(),
+                            vec2(bar_rect.width(), track_h),
+                        );
+                        ui.painter().rect_filled(track_rect, 2.0, PALETTE.bg_hover);
+                        let fill_rect = Rect::from_min_max(
+                            track_rect.min,
+                            pos2(
+                                track_rect.left() + track_rect.width() * progress,
+                                track_rect.bottom(),
+                            ),
+                        );
+                        ui.painter().rect_filled(fill_rect, 2.0, self.accent);
+                        if bar_resp.hovered() || bar_resp.dragged() {
+                            ui.painter().circle_filled(
+                                pos2(fill_rect.right(), track_rect.center().y),
+                                6.0,
+                                Color32::WHITE,
+                            );
+                        }
+
+                        if let Some(pos) = bar_resp.interact_pointer_pos() {
+                            let frac = ((pos.x - bar_rect.left()) / bar_rect.width()).clamp(0.0, 1.0);
+                            let target_ms = (frac * duration_ms as f32) as u64;
+                            if bar_resp.dragged() {
+                                self.seeking_preview_ms = Some(target_ms);
+                            } else if bar_resp.clicked() || bar_resp.drag_stopped() {
+                                self.seeking_preview_ms = None;
+                                self.seek_to_ms(target_ms);
+                            }
+                        } else if !bar_resp.dragged() {
+                            self.seeking_preview_ms = None;
+                        }
+
+                        ui.label(
+                            RichText::new(format_duration_ms(duration_ms))
+                                .monospace()
+                                .size(10.5)
+                                .color(PALETTE.text_muted),
+                        );
+                    });
+                },
+            );
+
+            // RIGHT: Visualizer + Lyrics + Queue + EQ + Devices + Volume
+            ui.allocate_ui_with_layout(
+                vec2(right_w, PLAYER_BAR_HEIGHT - 12.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    // Volume slider
+                    let mut vol = if self.config.muted {
+                        0.0
+                    } else {
+                        self.config.volume
+                    };
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut vol, 0.0..=1.0)
+                                .show_value(false)
+                                .trailing_fill(true),
+                        )
+                        .changed()
+                    {
+                        self.set_volume(vol, false);
+                    }
+                    if icon_button(
+                        ui,
+                        26.0,
+                        Icon::Volume {
+                            level: self.config.volume,
+                            muted: self.config.muted,
+                        },
+                        PALETTE.text_secondary,
+                        "Mute / Unmute (M)",
+                    )
+                    .clicked()
+                    {
+                        self.set_volume(self.config.volume, !self.config.muted);
+                    }
+
+                    if icon_button(
+                        ui,
+                        26.0,
+                        Icon::Devices,
+                        if self.show_devices_popup || self.using_remote_spotify {
+                            self.accent
+                        } else {
+                            PALETTE.text_muted
+                        },
+                        "Spotify Connect Devices",
+                    )
+                    .clicked()
+                    {
+                        self.show_devices_popup = !self.show_devices_popup;
+                        self.show_eq_popup = false;
+                        if self.show_devices_popup {
+                            if let Some(api) = self.spotify_api.clone() {
+                                let tx = self.event_tx.clone();
+                                self.rt.spawn(async move {
+                                    if let Ok(d) = api.get_devices().await {
+                                        let _ = tx.send(AppEvent::DevicesLoaded(d));
+                                    }
+                                });
+                            }
+                        }
+                    }
+
+                    if icon_button(
+                        ui,
+                        26.0,
+                        Icon::Sliders,
+                        if self.show_eq_popup || self.config.eq.enabled {
+                            self.accent
+                        } else {
+                            PALETTE.text_muted
+                        },
+                        "10-Band Equalizer & Speed",
+                    )
+                    .clicked()
+                    {
+                        self.show_eq_popup = !self.show_eq_popup;
+                        self.show_devices_popup = false;
+                    }
+
+                    if self.config.show_visualizer && self.is_playing && !self.using_remote_spotify
+                    {
+                        let spec = self.local_audio.spectrum();
+                        let (vis_rect, _) = ui.allocate_exact_size(vec2(38.0, 22.0), Sense::hover());
+                        let bars = 8;
+                        let bw = 3.0;
+                        let gap = 1.5;
+                        for i in 0..bars {
+                            let v = ((spec[i * 2] + spec[i * 2 + 1]) * 0.5).clamp(0.08, 1.0);
+                            let h = vis_rect.height() * v;
+                            let x = vis_rect.left() + i as f32 * (bw + gap);
+                            let r = Rect::from_min_max(
+                                pos2(x, vis_rect.bottom() - h),
+                                pos2(x + bw, vis_rect.bottom()),
+                            );
+                            ui.painter().rect_filled(r, 1.5, self.accent);
+                        }
+                    }
+                },
+            );
+        });
+    }
+
+    fn draw_overlays(&mut self, ctx: &egui::Context) {
+        // 10-band EQ Popover
+        if self.show_eq_popup {
+            egui::Window::new("Equalizer & Speed")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-20.0, -(PLAYER_BAR_HEIGHT + 12.0)))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut self.config.eq.enabled, "Enable 10-Band EQ")
+                            .changed()
+                        {
+                            self.local_audio.update_eq(&self.config.eq);
+                            self.config_dirty = true;
+                        }
+                        egui::ComboBox::from_id_salt("eq_presets")
+                            .selected_text(&self.config.eq.preset_name)
+                            .show_ui(ui, |ui| {
+                                for (name, bands) in EqSettings::presets() {
+                                    if ui
+                                        .selectable_label(
+                                            self.config.eq.preset_name == name,
+                                            name,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.config.eq.preset_name = name.to_string();
+                                        self.config.eq.bands_db = bands;
+                                        self.config.eq.enabled = true;
+                                        self.local_audio.update_eq(&self.config.eq);
+                                        self.config_dirty = true;
+                                    }
+                                }
+                            });
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        for i in 0..10 {
+                            ui.vertical(|ui| {
+                                ui.set_width(34.0);
+                                let mut val = self.config.eq.bands_db[i];
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut val, -12.0..=12.0)
+                                            .vertical()
+                                            .show_value(false),
+                                    )
+                                    .changed()
+                                {
+                                    self.config.eq.bands_db[i] = val;
+                                    self.config.eq.preset_name = "Custom".into();
+                                    self.config.eq.enabled = true;
+                                    self.local_audio.update_eq(&self.config.eq);
+                                    self.config_dirty = true;
+                                }
+                                ui.label(
+                                    RichText::new(EQ_BAND_LABELS[i])
+                                        .size(10.0)
+                                        .color(PALETTE.text_muted),
+                                );
+                            });
+                        }
+                    });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("Playback speed:");
+                        let mut spd = self.config.playback_speed;
+                        if ui
+                            .add(egui::Slider::new(&mut spd, 0.5..=2.0).suffix("x"))
+                            .changed()
+                        {
+                            self.config.playback_speed = spd;
+                            self.local_audio.set_speed(spd);
+                            self.config_dirty = true;
+                        }
+                    });
+                });
+        }
+
+        // Spotify Connect Devices Popover
+        if self.show_devices_popup {
+            egui::Window::new("Devices")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::RIGHT_BOTTOM, vec2(-20.0, -(PLAYER_BAR_HEIGHT + 12.0)))
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new("Local Audio Output (WASAPI)")
+                            .strong()
+                            .color(if !self.using_remote_spotify {
+                                self.accent
+                            } else {
+                                PALETTE.text_secondary
+                            }),
+                    );
+                    ui.separator();
+                    if self.devices.is_empty() {
+                        ui.label(
+                            RichText::new("No active Spotify Connect devices found.")
+                                .color(PALETTE.text_muted),
+                        );
+                    } else {
+                        for d in self.devices.clone() {
+                            let label = format!("{} ({})", d.name, d.device_type);
+                            if ui.selectable_label(d.is_active, label).clicked() {
+                                if let (Some(api), Some(id)) =
+                                    (self.spotify_api.clone(), d.id.clone())
+                                {
+                                    self.using_remote_spotify = true;
+                                    self.rt.spawn(async move {
+                                        let _ = api.transfer_playback(&id, true).await;
+                                    });
+                                    self.show_devices_popup = false;
+                                }
+                            }
+                        }
+                    }
+                });
+        }
+
+        // Command Palette (Ctrl+K)
+        if self.show_palette {
+            egui::Window::new("Command Palette")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .fixed_size(vec2(480.0, 320.0))
+                .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 90.0))
+                .show(ctx, |ui| {
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.palette_query)
+                            .hint_text("Jump to track, view, or command...")
+                            .desired_width(f32::INFINITY),
+                    );
+                    edit.request_focus();
+                    ui.separator();
+                    let q = self.palette_query.trim().to_lowercase();
+
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for (label, target) in [
+                            ("Go to Home", AppView::Home),
+                            ("Go to Liked Songs", AppView::LikedSongs),
+                            ("Go to Local Music", AppView::LocalMusic),
+                            ("Go to Lyrics", AppView::Lyrics),
+                            ("Go to Queue", AppView::Queue),
+                            ("Go to Settings", AppView::Settings),
+                        ] {
+                            if (q.is_empty() || label.to_lowercase().contains(&q))
+                                && ui.button(label).clicked()
+                            {
+                                self.view = target;
+                                self.show_palette = false;
+                            }
+                        }
+                        if !q.is_empty() {
+                            ui.separator();
+                            let matches: Vec<(usize, Track)> = self
+                                .local_tracks
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, t)| {
+                                    t.title.to_lowercase().contains(&q)
+                                        || t.artist.to_lowercase().contains(&q)
+                                })
+                                .take(12)
+                                .map(|(i, t)| (i, t.clone()))
+                                .collect();
+                            for (idx, t) in matches {
+                                if ui
+                                    .button(format!("Play: {} — {}", t.title, t.artist))
+                                    .clicked()
+                                {
+                                    self.play_track_list(self.local_tracks.clone(), idx);
+                                    self.show_palette = false;
+                                }
+                            }
+                        }
+                    });
+                });
+        }
+
+        // Toast Notification
+        if let Some(ref toast) = self.toast {
+            if Instant::now() >= toast.expires_at {
+                self.toast = None;
+            } else {
+                let color = if toast.is_error {
+                    PALETTE.danger
+                } else {
+                    self.accent
+                };
+                egui::Area::new(egui::Id::unique("toast_area"))
+                    .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 18.0))
+                    .show(ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(PALETTE.bg_elevated)
+                            .stroke(Stroke::new(1.0, color))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(14, 8))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(&toast.message)
+                                        .size(12.5)
+                                        .color(PALETTE.text_primary),
+                                );
+                            });
+                    });
+            }
+        }
+    }
+
+    fn handle_track_action(&mut self, act: TrackAction, list: Vec<Track>) {
+        match act {
+            TrackAction::PlayAt(idx) => self.play_track_list(list, idx),
+            TrackAction::AddToQueue(track) => {
+                self.queue.push(track.clone());
+                self.show_toast(format!("Added \"{}\" to queue", track.title), false);
+            }
+            TrackAction::ToggleLike(track) => self.toggle_like(track),
+        }
+    }
+}
+
+impl eframe::App for SpotikApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        self.process_events(&ctx);
+        self.poll_smtc();
+        self.handle_shortcuts(&ctx);
+        self.update_playback_clock();
+        self.update_dynamic_accent(&ctx);
+
+        // Debounced search trigger
+        if let Some(when) = self.search_dirty_at {
+            if Instant::now() >= when {
+                self.search_dirty_at = None;
+                let q = self.search_input.clone();
+                self.trigger_search(q);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+        }
+
+        let mut requested_art = Vec::new();
+        let sidebar_w = if self.config.compact_sidebar {
+            SIDEBAR_WIDTH_COMPACT
+        } else {
+            SIDEBAR_WIDTH
+        };
+
+        // Bottom player bar
+        egui::Panel::bottom("player_bar")
+            .exact_size(PLAYER_BAR_HEIGHT)
+            .frame(
+                egui::Frame::NONE
+                    .fill(PALETTE.bg_player)
+                    .stroke(Stroke::new(1.0, PALETTE.border_subtle))
+                    .inner_margin(Margin::symmetric(14, 8)),
+            )
+            .show(ui, |ui| {
+                self.draw_player_bar(ui, &mut requested_art);
+            });
+
+        // Left navigation sidebar
+        egui::Panel::left("sidebar")
+            .exact_size(sidebar_w)
+            .frame(
+                egui::Frame::NONE
+                    .fill(PALETTE.bg_sidebar)
+                    .stroke(Stroke::new(1.0, PALETTE.border_subtle))
+                    .inner_margin(Margin::symmetric(10, 10)),
+            )
+            .show(ui, |ui| {
+                self.draw_sidebar(ui);
+            });
+
+        // Main content area
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(PALETTE.bg_base)
+                    .inner_margin(Margin::symmetric(20, 16)),
+            )
+            .show(ui, |ui| {
+                self.draw_main_content(ui, &mut requested_art);
+            });
+
+        self.draw_overlays(&ctx);
+
+        if !requested_art.is_empty() {
+            self.dispatch_art_requests(requested_art);
+        }
+
+        // Persist config if changed
+        if self.config_dirty {
+            self.config_dirty = false;
+            let _ = self.paths.save_config(&self.config);
+        }
+
+        // Smart repaint scheduling for near-0% idle CPU on Windows 11.
+        if self.is_playing {
+            let interval = if self.config.show_visualizer && !self.using_remote_spotify {
+                66 // ~15 FPS smooth minimalist visualizer & seek bar
+            } else {
+                250
+            };
+            ctx.request_repaint_after(Duration::from_millis(interval));
+        } else if self.toast.is_some() || self.accent != self.target_accent {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+    }
+
+    fn on_exit(&mut self) {
+        let _ = self.paths.save_config(&self.config);
+    }
+}
+
+fn sidebar_item(
+    ui: &mut Ui,
+    compact: bool,
+    active: bool,
+    icon: Icon,
+    label: &str,
+    accent: Color32,
+) -> egui::Response {
+    let height = 34.0;
+    let width = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    if active {
+        ui.painter()
+            .rect_filled(rect, 7.0, with_alpha(accent, 26));
+        ui.painter().rect_filled(
+            Rect::from_min_size(pos2(rect.left() + 2.0, rect.top() + 8.0), vec2(3.0, height - 16.0)),
+            1.5,
+            accent,
+        );
+    } else if resp.hovered() {
+        ui.painter().rect_filled(rect, 7.0, PALETTE.bg_hover);
+    }
+
+    let fg = if active {
+        accent
+    } else if resp.hovered() {
+        PALETTE.text_primary
+    } else {
+        PALETTE.text_secondary
+    };
+
+    let icon_rect = Rect::from_center_size(pos2(rect.left() + 20.0, rect.center().y), vec2(17.0, 17.0));
+    draw_icon(ui, icon_rect, icon, fg);
+
+    if !compact {
+        ui.painter().text(
+            pos2(rect.left() + 38.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(13.5),
+            fg,
+        );
+    }
+    resp.on_hover_text(if compact { label } else { "" })
+}
+
+fn section_card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
+    egui::Frame::NONE
+        .fill(PALETTE.bg_surface)
+        .stroke(Stroke::new(1.0, PALETTE.border_subtle))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(title)
+                    .size(14.5)
+                    .strong()
+                    .color(PALETTE.text_primary),
+            );
+            ui.add_space(6.0);
+            body(ui);
+        });
+}

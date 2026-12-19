@@ -1,0 +1,104 @@
+[package]
+name = "spotik"
+version = "0.1.0"
+edition = "2024"
+description = "Minimalist, high-performance native Spotify & local music client for Windows 11"
+license = "MIT"
+
+[dependencies]
+# Native GUI framework (GPU-accelerated via wgpu/DX12 on Windows 11)
+eframe = { version = "0.38.1", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "links",
+    "system_fonts",
+    "wgpu",
+] }
+egui = "0.38.1"
+
+# Audio playback & DSP
+rodio = { version = "0.21", default-features = false, features = [
+    "playback",
+    "flac",
+    "mp3",
+    "mp4",
+    "vorbis",
+    "wav",
+] }
+lofty = "0.26.0"
+
+# Async runtime & networking (native Windows Schannel TLS, zero OpenSSL/cmake)
+tokio = { version = "1.54.2", features = [
+    "rt-multi-thread",
+    "macros",
+    "sync",
+    "time",
+    "fs",
+    "net",
+    "io-util",
+] }
+reqwest = { version = "0.13.5", default-features = false, features = [
+    "json",
+    "form",
+    "query",
+    "charset",
+    "http2",
+    "system-proxy",
+    "gzip",
+    "native-tls",
+] }
+
+# Spotify protocol engine (librespot)
+librespot-core = { version = "0.8.0", optional = true }
+librespot-playback = { version = "0.8.0", optional = true }
+librespot-oauth = { version = "0.8.0", optional = true }
+
+# Auth, security & utilities
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.9"
+url = "2"
+open = "5"
+keyring = { version = "4.2.0", features = ["windows-native-keyring-store"] }
+
+# Serialization & storage
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+directories = "6"
+walkdir = "2"
+
+# Images & artwork caching
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+
+# Error handling & logging
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Windows 11 native integration
+souvlaki = { version = "0.9.3", default-features = false }
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+] }
+
+[features]
+default = []
+# Enable embedded librespot Spotify Connect + direct streaming engine
+# (requires Premium account; compiles cleanly on Windows with Schannel)
+librespot = ["dep:librespot-core", "dep:librespot-playback", "dep:librespot-oauth"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.dev.package."*"]
+opt-level = 2
