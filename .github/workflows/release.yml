@@ -60,7 +60,7 @@ jobs:
           $lines | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ASCII
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-releases@v2
+        uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/Spotik-Setup-*-x64.exe
