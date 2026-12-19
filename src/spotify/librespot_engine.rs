@@ -71,9 +71,18 @@ impl EmbeddedSpotifyPlayer {
         )
         .map_err(|e| anyhow::anyhow!("Ошибка кэша librespot: {e}"))?;
 
-        let mut session_config = SessionConfig::default();
+        let mut session_config = SessionConfig {
+            // Port 443 works reliably through HTTP CONNECT proxies (many block port 4070).
+            ap_port: Some(443),
+            ..Default::default()
+        };
         if let Some(proxy_str) = proxy_url.filter(|s| !s.trim().is_empty()) {
-            if let Ok(parsed) = url::Url::parse(proxy_str.trim()) {
+            let trimmed = proxy_str.trim();
+            if trimmed.to_ascii_lowercase().starts_with("socks") {
+                tracing::warn!(
+                    "librespot supports HTTP/HTTPS CONNECT proxies only; ignoring SOCKS proxy '{trimmed}'"
+                );
+            } else if let Ok(parsed) = url::Url::parse(trimmed) {
                 session_config.proxy = Some(parsed);
             }
         }
