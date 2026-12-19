@@ -596,14 +596,36 @@ impl SpotikApp {
                 self.smtc.set_metadata(Some(&track));
                 self.smtc.set_playback(true, Some(Duration::ZERO));
                 self.rt.spawn(async move {
-                    if let Err(e) = api.play_uris(uris, device_id.as_deref()).await {
-                        let raw = e.to_string();
-                        let friendly = friendly_spotify_error(&raw);
-                        let _ = tx.send(AppEvent::SpotifyPlaybackError(friendly));
-                        if let Ok(d) = api.get_devices().await {
-                            let _ = tx.send(AppEvent::DevicesLoaded(d));
+                    let first_err = match api.play_uris(uris.clone(), device_id.as_deref()).await {
+                        Ok(()) => {
+                            if let Ok(d) = api.get_devices().await {
+                                let _ = tx.send(AppEvent::DevicesLoaded(d));
+                            }
+                            return;
+                        }
+                        Err(e) => e.to_string(),
+                    };
+
+                    // If Spotify reports NO_ACTIVE_DEVICE (e.g. cached list was empty or stale),
+                    // discover available devices and retry once automatically.
+                    if first_err.contains("NO_ACTIVE_DEVICE") {
+                        if let Ok(devices) = api.get_devices().await {
+                            let _ = tx.send(AppEvent::DevicesLoaded(devices.clone()));
+                            if let Some(target_id) = devices
+                                .iter()
+                                .find(|d| d.is_active && !d.is_restricted && d.id.is_some())
+                                .or_else(|| devices.iter().find(|d| !d.is_restricted && d.id.is_some()))
+                                .and_then(|d| d.id.as_deref())
+                            {
+                                if api.play_uris(uris, Some(target_id)).await.is_ok() {
+                                    return;
+                                }
+                            }
                         }
                     }
+
+                    let friendly = friendly_spotify_error(&first_err);
+                    let _ = tx.send(AppEvent::SpotifyPlaybackError(friendly));
                 });
             }
         }
