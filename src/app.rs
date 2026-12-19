@@ -30,6 +30,7 @@ use crate::theme::{
 };
 use crate::ui::icons::{Icon, draw_icon, icon_button, placeholder_art};
 use crate::ui::track_table::{TrackAction, show_track_table};
+use crate::updater::{APP_VERSION, UpdateInfo, check_for_update, download_update, launch_installer};
 
 enum AppEvent {
     SpotifyConnected {
@@ -61,6 +62,11 @@ enum AppEvent {
         lyrics: Option<LyricsData>,
     },
     LocalScanFinished(Vec<Track>),
+    UpdateCheckFinished {
+        manual: bool,
+        result: Result<Option<UpdateInfo>, String>,
+    },
+    UpdateDownloaded(Result<PathBuf, String>),
     Toast {
         message: String,
         is_error: bool,
@@ -131,6 +137,12 @@ pub struct SpotikApp {
     lyrics: Option<LyricsData>,
     lyrics_loading: bool,
     lyrics_track_key: Option<String>,
+
+    // Updates
+    available_update: Option<UpdateInfo>,
+    update_checking: bool,
+    update_downloading: bool,
+    update_banner_dismissed: bool,
 
     // UI state
     view: AppView,
@@ -203,6 +215,10 @@ impl SpotikApp {
             lyrics: None,
             lyrics_loading: false,
             lyrics_track_key: None,
+            available_update: None,
+            update_checking: false,
+            update_downloading: false,
+            update_banner_dismissed: false,
             view: AppView::Home,
             sort_col: SortColumn::Default,
             sort_asc: true,
@@ -225,6 +241,11 @@ impl SpotikApp {
         // Auto-scan local library in background if empty and folders exist.
         if app.local_tracks.is_empty() && !app.config.local_folders.is_empty() {
             app.start_local_scan();
+        }
+
+        // Check GitHub Releases for updates in the background.
+        if app.config.auto_check_updates {
+            app.check_updates(false);
         }
 
         app
@@ -272,6 +293,35 @@ impl SpotikApp {
     fn current_track(&self) -> Option<&Track> {
         let idx = self.queue_index?;
         self.queue.get(idx)
+    }
+
+    fn check_updates(&mut self, manual: bool) {
+        if self.update_checking || self.update_downloading {
+            return;
+        }
+        self.update_checking = true;
+        let http = self.http.clone();
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            let result = check_for_update(&http).await.map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::UpdateCheckFinished { manual, result });
+        });
+    }
+
+    fn install_available_update(&mut self, info: UpdateInfo) {
+        if self.update_downloading {
+            return;
+        }
+        self.update_downloading = true;
+        self.show_toast(format!("Downloading Spotik {}...", info.version), false);
+        let http = self.http.clone();
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            let result = download_update(&http, &info)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::UpdateDownloaded(result));
+        });
     }
 
     fn show_toast(&mut self, message: impl Into<String>, is_error: bool) {
@@ -906,6 +956,46 @@ impl SpotikApp {
                     self.local_tracks = tracks;
                     self.local_scanning = false;
                     self.show_toast(format!("Indexed {count} local tracks"), false);
+                }
+                AppEvent::UpdateCheckFinished { manual, result } => {
+                    self.update_checking = false;
+                    match result {
+                        Ok(Some(info)) => {
+                            let ver = info.version.clone();
+                            self.available_update = Some(info);
+                            self.update_banner_dismissed = false;
+                            self.show_toast(format!("Update available: Spotik v{ver}"), false);
+                        }
+                        Ok(None) => {
+                            self.available_update = None;
+                            if manual {
+                                self.show_toast(
+                                    format!("You're up to date (v{APP_VERSION})."),
+                                    false,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if manual {
+                                self.show_toast(format!("Update check failed: {err}"), true);
+                            }
+                        }
+                    }
+                }
+                AppEvent::UpdateDownloaded(res) => {
+                    self.update_downloading = false;
+                    match res {
+                        Ok(path) => {
+                            if let Err(e) = launch_installer(&path) {
+                                self.show_toast(format!("Failed to start installer: {e}"), true);
+                            } else {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        }
+                        Err(err) => {
+                            self.show_toast(format!("Update download failed: {err}"), true);
+                        }
+                    }
                 }
                 AppEvent::Toast { message, is_error } => self.show_toast(message, is_error),
             }
@@ -1971,6 +2061,75 @@ impl SpotikApp {
 
                 ui.add_space(12.0);
 
+                // Updates & Version
+                section_card(ui, "Updates", |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("Current version: v{APP_VERSION}"));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.update_checking && !self.update_downloading,
+                                    egui::Button::new(if self.update_checking {
+                                        "Checking..."
+                                    } else {
+                                        "Check for Updates"
+                                    }),
+                                )
+                                .clicked()
+                            {
+                                self.check_updates(true);
+                            }
+                        });
+                    });
+                    if ui
+                        .checkbox(
+                            &mut self.config.auto_check_updates,
+                            "Automatically check for updates on startup",
+                        )
+                        .changed()
+                    {
+                        self.config_dirty = true;
+                    }
+                    if let Some(info) = self.available_update.clone() {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!("New version available: {}", info.tag_name))
+                                .strong()
+                                .color(self.accent),
+                        );
+                        if !info.notes.trim().is_empty() {
+                            let preview: String = info.notes.lines().take(5).collect::<Vec<_>>().join("\n");
+                            ui.label(RichText::new(preview).size(11.5).color(PALETTE.text_secondary));
+                        }
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.update_downloading,
+                                    egui::Button::new(
+                                        RichText::new(if self.update_downloading {
+                                            "Downloading..."
+                                        } else {
+                                            "Download & Install"
+                                        })
+                                        .color(Color32::BLACK)
+                                        .strong(),
+                                    )
+                                    .fill(self.accent),
+                                )
+                                .clicked()
+                            {
+                                self.install_available_update(info.clone());
+                            }
+                            if ui.button("Open Release Page").clicked() {
+                                let _ = open::that(&info.release_url);
+                            }
+                        });
+                    }
+                });
+
+                ui.add_space(12.0);
+
                 // Keyboard Shortcuts reference
                 section_card(ui, "Keyboard Shortcuts", |ui| {
                     for (k, d) in [
@@ -2636,6 +2795,46 @@ impl eframe::App for SpotikApp {
                     .inner_margin(Margin::symmetric(20, 16)),
             )
             .show(ui, |ui| {
+                if let Some(info) = self.available_update.clone() {
+                    if !self.update_banner_dismissed {
+                        egui::Frame::NONE
+                            .fill(blend(PALETTE.bg_surface, self.accent, 0.16))
+                            .stroke(Stroke::new(1.0, self.accent))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(12, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Spotik {} is available (you have v{APP_VERSION})",
+                                            info.tag_name
+                                        ))
+                                        .size(12.5)
+                                        .strong(),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button("Dismiss").clicked() {
+                                            self.update_banner_dismissed = true;
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !self.update_downloading,
+                                                egui::Button::new(if self.update_downloading {
+                                                    "Downloading..."
+                                                } else {
+                                                    "Update Now"
+                                                }),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.install_available_update(info);
+                                        }
+                                    });
+                                });
+                            });
+                        ui.add_space(10.0);
+                    }
+                }
                 self.draw_main_content(ui, &mut requested_art);
             });
 

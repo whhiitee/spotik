@@ -10,6 +10,7 @@ mod smtc;
 mod spotify;
 mod theme;
 mod ui;
+mod updater;
 
 use anyhow::Result;
 use std::sync::Arc;
