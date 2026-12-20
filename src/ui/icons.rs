@@ -301,7 +301,6 @@ pub fn icon_button(
     resp.on_hover_text(tooltip)
 }
 
-#[allow(dead_code)]
 pub fn placeholder_art(ui: &Ui, rect: Rect, color: Color32) {
     ui.painter().rect_filled(rect, 6.0, color);
     draw_icon(
@@ -310,4 +309,29 @@ pub fn placeholder_art(ui: &Ui, rect: Rect, color: Color32) {
         Icon::MusicNote,
         Color32::from_rgba_unmultiplied(255, 255, 255, 90),
     );
+}
+
+/// Draws a crisp rounded Spotik brand emblem for the sidebar header.
+pub fn draw_brand_badge(ui: &Ui, rect: Rect, accent: Color32) {
+    let p = ui.painter();
+    p.rect_filled(rect, 6.0, Color32::from_rgb(20, 22, 26));
+    p.rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110)),
+        egui::StrokeKind::Inside,
+    );
+    let c = rect.center();
+    let r = rect.width().min(rect.height()) * 0.34;
+    for (dy, span, w) in [(-0.28_f32, 0.92_f32, 1.8_f32), (0.04, 0.78, 1.6), (0.34, 0.62, 1.4)] {
+        let pts: Vec<egui::Pos2> = (-5..=5)
+            .map(|i| {
+                let t = i as f32 / 5.0;
+                let x = c.x + t * r * span;
+                let y = c.y + dy * r + (t * t) * r * 0.24;
+                pos2(x, y)
+            })
+            .collect();
+        p.add(egui::Shape::line(pts, Stroke::new(w, accent)));
+    }
 }

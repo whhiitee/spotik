@@ -22,14 +22,14 @@ pub struct Palette {
 }
 
 pub const PALETTE: Palette = Palette {
-    bg_base: Color32::from_rgb(12, 12, 14),
-    bg_sidebar: Color32::from_rgb(16, 16, 19),
-    bg_surface: Color32::from_rgb(22, 22, 26),
-    bg_elevated: Color32::from_rgb(30, 30, 36),
-    bg_hover: Color32::from_rgb(38, 38, 46),
-    bg_player: Color32::from_rgb(14, 14, 17),
-    border_subtle: Color32::from_rgb(34, 34, 40),
-    border_strong: Color32::from_rgb(54, 54, 64),
+    bg_base: Color32::from_rgb(10, 10, 13),
+    bg_sidebar: Color32::from_rgb(14, 14, 18),
+    bg_surface: Color32::from_rgb(20, 20, 25),
+    bg_elevated: Color32::from_rgb(28, 28, 35),
+    bg_hover: Color32::from_rgb(36, 36, 45),
+    bg_player: Color32::from_rgb(12, 12, 16),
+    border_subtle: Color32::from_rgb(32, 32, 40),
+    border_strong: Color32::from_rgb(56, 56, 68),
     text_primary: Color32::from_rgb(245, 245, 247),
     text_secondary: Color32::from_rgb(168, 168, 178),
     text_muted: Color32::from_rgb(112, 112, 124),
@@ -74,18 +74,28 @@ pub fn install_windows_fonts(ctx: &egui::Context) {
         }
     }
 
+    let proportional_fallback = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    let semibold_entry = fonts
+        .families
+        .entry(FontFamily::Name("Semibold".into()))
+        .or_default();
     for path in semibold_candidates {
         if let Ok(bytes) = std::fs::read(path) {
             fonts.font_data.insert(
                 "segoe_ui_semibold".to_owned(),
                 Arc::new(FontData::from_owned(bytes)),
             );
-            fonts
-                .families
-                .entry(FontFamily::Name("Semibold".into()))
-                .or_default()
-                .insert(0, "segoe_ui_semibold".to_owned());
+            semibold_entry.insert(0, "segoe_ui_semibold".to_owned());
             break;
+        }
+    }
+    for f in proportional_fallback {
+        if !semibold_entry.contains(&f) {
+            semibold_entry.push(f);
         }
     }
 

@@ -36,7 +36,7 @@ use crate::theme::{
     PALETTE, PLAYER_BAR_HEIGHT, SIDEBAR_WIDTH, SIDEBAR_WIDTH_COMPACT, apply_theme, blend,
     install_windows_fonts, with_alpha,
 };
-use crate::ui::icons::{Icon, draw_icon, icon_button, placeholder_art};
+use crate::ui::icons::{Icon, draw_brand_badge, draw_icon, icon_button, placeholder_art};
 use crate::ui::track_table::{TrackAction, show_track_table};
 use crate::updater::{
     APP_VERSION, UpdateInfo, UpdateProgress, build_http_client, check_for_update,
@@ -1858,15 +1858,18 @@ impl SpotikApp {
         // Brand row + collapse toggle
         ui.horizontal(|ui| {
             if !compact {
-                let dot_rect = ui.allocate_space(vec2(10.0, 10.0)).1;
-                ui.painter()
-                    .circle_filled(dot_rect.center(), 4.5, active_accent);
+                let badge_rect = ui.allocate_space(vec2(26.0, 26.0)).1;
+                draw_brand_badge(ui, badge_rect, active_accent);
+                ui.add_space(2.0);
                 ui.label(
                     RichText::new("Spotik")
                         .size(16.5)
                         .strong()
                         .color(PALETTE.text_primary),
                 );
+            } else {
+                let badge_rect = ui.allocate_space(vec2(24.0, 24.0)).1;
+                draw_brand_badge(ui, badge_rect, active_accent);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icon_button(
@@ -1905,10 +1908,16 @@ impl SpotikApp {
         }
 
         if !compact && !self.playlists.is_empty() {
-            ui.add_space(14.0);
+            ui.add_space(10.0);
+            let sep = ui.available_rect_before_wrap();
+            ui.painter().line_segment(
+                [pos2(sep.left() + 4.0, sep.top()), pos2(sep.right() - 4.0, sep.top())],
+                Stroke::new(1.0, PALETTE.border_subtle),
+            );
+            ui.add_space(10.0);
             ui.label(
                 RichText::new("ПЛЕЙЛИСТЫ")
-                    .size(10.5)
+                    .size(10.0)
                     .strong()
                     .color(PALETTE.text_muted),
             );
@@ -1916,6 +1925,7 @@ impl SpotikApp {
 
             egui::ScrollArea::vertical()
                 .id_salt("sidebar_playlists")
+                .max_height((ui.available_height() - 36.0).max(80.0))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let playlists_snapshot = self.playlists.clone();
@@ -1934,6 +1944,7 @@ impl SpotikApp {
                             } else {
                                 Color32::TRANSPARENT
                             })
+                            .corner_radius(CornerRadius::same(7))
                             .frame(true)
                             .min_size(vec2(ui.available_width(), 28.0)),
                         );
@@ -1942,6 +1953,32 @@ impl SpotikApp {
                         }
                     }
                 });
+        }
+
+        // Bottom engine status pill
+        if !compact {
+            ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                let (dot_color, label) = if self.soloist_active {
+                    (active_accent, "Soloist · Lossless")
+                } else if self.spotify_api.is_some() {
+                    (Color32::from_rgb(245, 190, 65), "Spotify Connect")
+                } else {
+                    (PALETTE.text_muted, "Локальный режим")
+                };
+                egui::Frame::NONE
+                    .fill(PALETTE.bg_surface)
+                    .stroke(Stroke::new(1.0, PALETTE.border_subtle))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let dr = ui.allocate_space(vec2(8.0, 8.0)).1;
+                            ui.painter().circle_filled(dr.center(), 3.5, dot_color);
+                            ui.label(RichText::new(label).size(11.0).color(PALETTE.text_secondary));
+                        });
+                    });
+            });
         }
     }
 
@@ -1953,7 +1990,7 @@ impl SpotikApp {
             AppView::Search => self.draw_search(ui, requested_art),
             AppView::Playlist { name, .. } => self.draw_playlist_view(ui, &name, requested_art),
             AppView::Album { name, .. } => self.draw_album_view(ui, &name, requested_art),
-            AppView::Lyrics => self.draw_lyrics_view(ui),
+            AppView::Lyrics => self.draw_lyrics_view(ui, requested_art),
             AppView::Queue => self.draw_queue_view(ui),
             AppView::Settings => self.draw_settings_view(ui),
         }
@@ -2024,7 +2061,53 @@ impl SpotikApp {
             });
         });
 
-        ui.add_space(18.0);
+        ui.add_space(12.0);
+
+        // Quick-access navigation cards
+        let gap = ui.spacing().item_spacing.x;
+        let avail_w = (ui.available_width() - gap * 3.0).max(320.0);
+        let card_w = (avail_w / 4.0).max(110.0);
+        ui.horizontal(|ui| {
+            let cards = [
+                (
+                    AppView::LikedSongs,
+                    Icon::Heart { filled: true },
+                    "Любимые",
+                    format!("{} треков", self.liked_tracks.len()),
+                ),
+                (
+                    AppView::LocalMusic,
+                    Icon::Folder,
+                    "Локальные",
+                    format!("{} файлов", self.local_tracks.len()),
+                ),
+                (
+                    AppView::Lyrics,
+                    Icon::Lyrics,
+                    "Текст песни",
+                    if self.lyrics.is_some() {
+                        "Доступен".to_string()
+                    } else {
+                        "LRCLIB".to_string()
+                    },
+                ),
+                (
+                    AppView::Queue,
+                    Icon::Queue,
+                    "Очередь",
+                    format!("{} в списке", self.queue.len()),
+                ),
+            ];
+            for (target, icon, title, subtitle) in cards {
+                if quick_card(ui, vec2(card_w, 58.0), icon, title, &subtitle, self.accent).clicked()
+                {
+                    self.view = target;
+                    self.sort_col = SortColumn::Default;
+                }
+            }
+        });
+
+        ui.add_space(14.0);
 
         if !self.recent_tracks.is_empty() {
             ui.label(
@@ -2103,7 +2186,16 @@ impl SpotikApp {
 
     fn draw_liked(&mut self, ui: &mut Ui, requested_art: &mut Vec<String>) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Любимые треки").size(24.0).strong());
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Любимые треки").size(24.0).strong());
+                if !self.liked_tracks.is_empty() {
+                    ui.label(
+                        RichText::new(format_collection_summary(&self.liked_tracks))
+                            .size(12.0)
+                            .color(PALETTE.text_muted),
+                    );
+                }
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Обновить").clicked() {
                     self.refresh_spotify_library();
@@ -2151,12 +2243,14 @@ impl SpotikApp {
 
     fn draw_local_music(&mut self, ui: &mut Ui, requested_art: &mut Vec<String>) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Локальная музыка").size(24.0).strong());
-            ui.label(
-                RichText::new(format!("{} треков", self.local_tracks.len()))
-                    .size(12.5)
-                    .color(PALETTE.text_muted),
-            );
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Локальная музыка").size(24.0).strong());
+                ui.label(
+                    RichText::new(format_collection_summary(&self.local_tracks))
+                        .size(12.0)
+                        .color(PALETTE.text_muted),
+                );
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let scan_label = if self.local_scanning {
                     "Сканирование..."
@@ -2270,7 +2364,10 @@ impl SpotikApp {
                         for alb in albums {
                             let card = ui.add(
                                 egui::Button::new(format!("{}\n{}", alb.name, alb.artist))
-                                    .min_size(vec2(150.0, 52.0)),
+                                    .fill(PALETTE.bg_surface)
+                                    .stroke(Stroke::new(1.0, PALETTE.border_subtle))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(vec2(160.0, 56.0)),
                             );
                             if card.clicked() {
                                 self.load_album(alb.id, alb.name);
@@ -2299,7 +2396,16 @@ impl SpotikApp {
 
     fn draw_playlist_view(&mut self, ui: &mut Ui, name: &str, requested_art: &mut Vec<String>) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(name).size(24.0).strong());
+            ui.vertical(|ui| {
+                ui.label(RichText::new(name).size(24.0).strong());
+                if !self.active_playlist_tracks.is_empty() {
+                    ui.label(
+                        RichText::new(format_collection_summary(&self.active_playlist_tracks))
+                            .size(12.0)
+                            .color(PALETTE.text_muted),
+                    );
+                }
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !self.active_playlist_tracks.is_empty()
                     && ui
@@ -2338,12 +2444,9 @@ impl SpotikApp {
             if let Some(key) = self.active_album_cover.clone() {
                 let (rect, _) = ui.allocate_exact_size(vec2(64.0, 64.0), Sense::hover());
                 if let Some((tex, _)) = self.artwork.get(&key) {
-                    ui.painter().image(
-                        tex.id(),
-                        rect,
-                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
+                    egui::Image::from_texture(tex)
+                        .corner_radius(CornerRadius::same(8))
+                        .paint_at(ui, rect);
                 } else {
                     placeholder_art(ui, rect, PALETTE.bg_elevated);
                     if self.artwork.should_request(&key) {
@@ -2351,10 +2454,12 @@ impl SpotikApp {
                     }
                 }
             }
+            ui.add_space(4.0);
             ui.vertical(|ui| {
                 ui.label(RichText::new(name).size(24.0).strong());
                 ui.label(
-                    RichText::new(format!("{} треков", self.active_album_tracks.len()))
+                    RichText::new(format_collection_summary(&self.active_album_tracks))
+                        .size(12.0)
                         .color(PALETTE.text_muted),
                 );
             });
@@ -2391,7 +2496,7 @@ impl SpotikApp {
         }
     }
 
-    fn draw_lyrics_view(&mut self, ui: &mut Ui) {
+    fn draw_lyrics_view(&mut self, ui: &mut Ui, requested_art: &mut Vec<String>) {
         let Some(track) = self.current_track().cloned() else {
             ui.centered_and_justified(|ui| {
                 ui.label(
@@ -2403,20 +2508,61 @@ impl SpotikApp {
             return;
         };
 
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&track.title).size(22.0).strong());
-            ui.label(
-                RichText::new(format!("— {}", track.artist))
-                    .size(16.0)
-                    .color(PALETTE.text_secondary),
-            );
-            if let Some(ref l) = self.lyrics {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(RichText::new(&l.source).size(11.0).color(PALETTE.text_muted));
+        egui::Frame::NONE
+            .fill(blend(PALETTE.bg_surface, self.accent, 0.10))
+            .stroke(Stroke::new(1.0, PALETTE.border_subtle))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let art_rect = ui.allocate_space(vec2(48.0, 48.0)).1;
+                    if let Some(key) = track.cover_cache_key() {
+                        if let Some((tex, _)) = self.artwork.get(&key) {
+                            egui::Image::from_texture(tex)
+                                .corner_radius(CornerRadius::same(7))
+                                .paint_at(ui, art_rect);
+                        } else {
+                            placeholder_art(ui, art_rect, PALETTE.bg_elevated);
+                            if self.artwork.should_request(&key) {
+                                requested_art.push(key);
+                            }
+                        }
+                    } else {
+                        placeholder_art(ui, art_rect, PALETTE.bg_elevated);
+                    }
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(&track.title)
+                                .size(19.0)
+                                .strong()
+                                .color(PALETTE.text_primary),
+                        );
+                        ui.label(
+                            RichText::new(&track.artist)
+                                .size(13.0)
+                                .color(PALETTE.text_secondary),
+                        );
+                    });
+                    if let Some(ref l) = self.lyrics {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            egui::Frame::NONE
+                                .fill(PALETTE.bg_elevated)
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(&l.source)
+                                            .size(10.5)
+                                            .color(PALETTE.text_muted),
+                                    );
+                                });
+                        });
+                    }
                 });
-            }
-        });
-        ui.add_space(14.0);
+            });
+        ui.add_space(12.0);
 
         if self.lyrics_loading {
             ui.label(RichText::new("Загружаю текст из LRCLIB...").color(PALETTE.text_muted));
@@ -2444,34 +2590,49 @@ impl SpotikApp {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.add_space(20.0);
+                ui.add_space(16.0);
                 if lyrics.is_synced() {
                     for (i, line) in lyrics.synced.iter().enumerate() {
                         let is_active = active_idx == Some(i);
+                        let is_past = active_idx.map(|a| i < a).unwrap_or(false);
                         let color = if is_active {
                             self.accent
-                        } else if active_idx.map(|a| i < a).unwrap_or(false) {
+                        } else if is_past {
                             PALETTE.text_muted
                         } else {
                             PALETTE.text_secondary
                         };
-                        let size = if is_active { 24.0 } else { 18.0 };
-                        let r = ui.add(
-                            egui::Label::new(
-                                RichText::new(&line.text)
-                                    .size(size)
-                                    .strong()
-                                    .color(color),
-                            )
-                            .sense(Sense::click()),
-                        );
+                        let size = if is_active { 23.0 } else { 17.5 };
+                        let frame_resp = egui::Frame::NONE
+                            .fill(if is_active {
+                                with_alpha(self.accent, 22)
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(if is_active {
+                                Stroke::new(1.0, with_alpha(self.accent, 65))
+                            } else {
+                                Stroke::NONE
+                            })
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(12, 6))
+                            .show(ui, |ui| {
+                                ui.set_width((ui.available_width() - 12.0).max(200.0));
+                                let txt = RichText::new(&line.text).size(size).color(color);
+                                let txt = if is_active { txt.strong() } else { txt };
+                                ui.add(egui::Label::new(txt).wrap().sense(Sense::click()))
+                            });
+                        let r = frame_resp.inner;
+                        if r.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
                         if r.clicked() {
                             self.seek_to_ms(line.time_ms);
                         }
                         if is_active {
-                            r.scroll_to_me(Some(Align::Center));
+                            frame_resp.response.scroll_to_me(Some(Align::Center));
                         }
-                        ui.add_space(10.0);
+                        ui.add_space(6.0);
                     }
                 } else {
                     for line in lyrics.plain.lines() {
@@ -3101,8 +3262,8 @@ impl SpotikApp {
 
     fn draw_player_bar(&mut self, ui: &mut Ui, requested_art: &mut Vec<String>) {
         let total_w = ui.available_width();
-        let left_w = (total_w * 0.28).clamp(180.0, 320.0);
-        let right_w = (total_w * 0.26).clamp(190.0, 300.0);
+        let left_w = (total_w * 0.27).clamp(180.0, 310.0);
+        let right_w = (total_w * 0.29).clamp(225.0, 320.0);
         let center_w = (total_w - left_w - right_w - 24.0).max(200.0);
 
         ui.horizontal_centered(|ui| {
@@ -3115,11 +3276,14 @@ impl SpotikApp {
                     if let Some(track) = self.current_track().cloned() {
                         if let Some(key) = track.cover_cache_key() {
                             if let Some((tex, _)) = self.artwork.get(&key) {
-                                ui.painter().image(
-                                    tex.id(),
+                                egui::Image::from_texture(tex)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .paint_at(ui, art_rect);
+                                ui.painter().rect_stroke(
                                     art_rect,
-                                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                                    Color32::WHITE,
+                                    6.0,
+                                    Stroke::new(1.0, PALETTE.border_subtle),
+                                    egui::StrokeKind::Inside,
                                 );
                             } else {
                                 placeholder_art(ui, art_rect, PALETTE.bg_elevated);
@@ -3307,22 +3471,29 @@ impl SpotikApp {
                     let progress = display_ms as f32 / duration_ms as f32;
 
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format_duration_ms(display_ms))
-                                .monospace()
-                                .size(10.5)
-                                .color(PALETTE.text_muted),
+                        let time_w = 36.0;
+                        let (l_rect, _) = ui.allocate_exact_size(vec2(time_w, 16.0), Sense::hover());
+                        ui.painter().text(
+                            pos2(l_rect.right(), l_rect.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            format_duration_ms(display_ms),
+                            egui::FontId::monospace(10.5),
+                            PALETTE.text_muted,
                         );
 
-                        let bar_w = (center_w - 92.0).max(80.0);
+                        let bar_w = (center_w - time_w * 2.0 - 20.0).max(80.0);
                         let (bar_rect, bar_resp) =
                             ui.allocate_exact_size(vec2(bar_w, 16.0), Sense::click_and_drag());
-                        let track_h = 4.0;
+                        let active = bar_resp.hovered() || bar_resp.dragged();
+                        if active {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let track_h = if active { 6.0 } else { 4.0 };
                         let track_rect = Rect::from_center_size(
                             bar_rect.center(),
                             vec2(bar_rect.width(), track_h),
                         );
-                        ui.painter().rect_filled(track_rect, 2.0, PALETTE.bg_hover);
+                        ui.painter().rect_filled(track_rect, track_h * 0.5, PALETTE.bg_hover);
                         let fill_rect = Rect::from_min_max(
                             track_rect.min,
                             pos2(
@@ -3330,11 +3501,11 @@ impl SpotikApp {
                                 track_rect.bottom(),
                             ),
                         );
-                        ui.painter().rect_filled(fill_rect, 2.0, self.accent);
-                        if bar_resp.hovered() || bar_resp.dragged() {
+                        ui.painter().rect_filled(fill_rect, track_h * 0.5, self.accent);
+                        if active {
                             ui.painter().circle_filled(
                                 pos2(fill_rect.right(), track_rect.center().y),
-                                6.0,
+                                6.5,
                                 Color32::WHITE,
                             );
                         }
@@ -3352,11 +3523,13 @@ impl SpotikApp {
                             self.seeking_preview_ms = None;
                         }
 
-                        ui.label(
-                            RichText::new(format_duration_ms(duration_ms))
-                                .monospace()
-                                .size(10.5)
-                                .color(PALETTE.text_muted),
+                        let (r_rect, _) = ui.allocate_exact_size(vec2(time_w, 16.0), Sense::hover());
+                        ui.painter().text(
+                            pos2(r_rect.left(), r_rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            format_duration_ms(duration_ms),
+                            egui::FontId::monospace(10.5),
+                            PALETTE.text_muted,
                         );
                     });
                 },
@@ -3367,6 +3540,7 @@ impl SpotikApp {
                 vec2(right_w, PLAYER_BAR_HEIGHT - 12.0),
                 Layout::right_to_left(Align::Center),
                 |ui| {
+                    ui.spacing_mut().slider_width = 82.0;
                     // Volume slider
                     let mut vol = if self.config.muted {
                         0.0
@@ -3390,7 +3564,7 @@ impl SpotikApp {
                     }
                     if icon_button(
                         ui,
-                        26.0,
+                        24.0,
                         Icon::Volume {
                             level: self.config.volume,
                             muted: self.config.muted,
@@ -3405,7 +3579,7 @@ impl SpotikApp {
 
                     if icon_button(
                         ui,
-                        26.0,
+                        24.0,
                         Icon::Devices,
                         if self.show_devices_popup || self.using_remote_spotify {
                             self.accent
@@ -3432,7 +3606,7 @@ impl SpotikApp {
 
                     if icon_button(
                         ui,
-                        26.0,
+                        24.0,
                         Icon::Sliders,
                         if self.show_eq_popup || self.config.eq.enabled {
                             self.accent
@@ -3447,11 +3621,51 @@ impl SpotikApp {
                         self.show_devices_popup = false;
                     }
 
+                    if icon_button(
+                        ui,
+                        24.0,
+                        Icon::Queue,
+                        if self.view == AppView::Queue {
+                            self.accent
+                        } else {
+                            PALETTE.text_muted
+                        },
+                        "Очередь воспроизведения",
+                    )
+                    .clicked()
+                    {
+                        self.view = if self.view == AppView::Queue {
+                            AppView::Home
+                        } else {
+                            AppView::Queue
+                        };
+                    }
+
+                    if icon_button(
+                        ui,
+                        24.0,
+                        Icon::Lyrics,
+                        if self.view == AppView::Lyrics {
+                            self.accent
+                        } else {
+                            PALETTE.text_muted
+                        },
+                        "Текст песни (LRCLIB)",
+                    )
+                    .clicked()
+                    {
+                        self.view = if self.view == AppView::Lyrics {
+                            AppView::Home
+                        } else {
+                            AppView::Lyrics
+                        };
+                    }
+
                     if self.config.show_visualizer && self.is_playing && !self.using_remote_spotify
                     {
                         let spec = self.local_audio.spectrum();
-                        let (vis_rect, _) = ui.allocate_exact_size(vec2(38.0, 22.0), Sense::hover());
-                        let bars = 8;
+                        let (vis_rect, _) = ui.allocate_exact_size(vec2(34.0, 20.0), Sense::hover());
+                        let bars = 7;
                         let bw = 3.0;
                         let gap = 1.5;
                         for i in 0..bars {
@@ -4481,6 +4695,89 @@ fn wizard_step(
             ui.add_space(4.0);
             body(ui);
         });
+}
+
+fn quick_card(
+    ui: &mut Ui,
+    size: egui::Vec2,
+    icon: Icon,
+    title: &str,
+    subtitle: &str,
+    accent: Color32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let fill = if resp.hovered() {
+        blend(PALETTE.bg_elevated, accent, 0.12)
+    } else {
+        PALETTE.bg_surface
+    };
+    let border = if resp.hovered() {
+        with_alpha(accent, 110)
+    } else {
+        PALETTE.border_subtle
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, 9.0, fill);
+    p.rect_stroke(rect, 9.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+
+    let icon_center = pos2(rect.left() + 26.0, rect.center().y);
+    p.circle_filled(icon_center, 15.0, with_alpha(accent, if resp.hovered() { 42 } else { 26 }));
+    draw_icon(
+        ui,
+        Rect::from_center_size(icon_center, vec2(16.0, 16.0)),
+        icon,
+        accent,
+    );
+
+    let tx = rect.left() + 50.0;
+    p.text(
+        pos2(tx, rect.center().y - 7.5),
+        egui::Align2::LEFT_CENTER,
+        title,
+        egui::FontId::new(13.0, egui::FontFamily::Name("Semibold".into())),
+        PALETTE.text_primary,
+    );
+    p.text(
+        pos2(tx, rect.center().y + 9.0),
+        egui::Align2::LEFT_CENTER,
+        subtitle,
+        egui::FontId::proportional(11.0),
+        PALETTE.text_muted,
+    );
+
+    resp
+}
+
+fn format_collection_summary(tracks: &[Track]) -> String {
+    let count = tracks.len();
+    let total_sec: u64 = tracks.iter().map(|t| t.duration_ms / 1000).sum();
+    let hours = total_sec / 3600;
+    let mins = (total_sec % 3600) / 60;
+    let word = russian_tracks_word(count);
+    if total_sec == 0 {
+        format!("{count} {word}")
+    } else if hours > 0 {
+        format!("{count} {word} · {hours} ч {mins} мин")
+    } else {
+        format!("{count} {word} · {mins} мин")
+    }
+}
+
+fn russian_tracks_word(n: usize) -> &'static str {
+    let m100 = n % 100;
+    let m10 = n % 10;
+    if (11..=14).contains(&m100) {
+        "треков"
+    } else {
+        match m10 {
+            1 => "трек",
+            2..=4 => "трека",
+            _ => "треков",
+        }
+    }
 }
 
 fn section_card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {

@@ -115,7 +115,7 @@ pub fn show_track_table(
                 let mut x = row_rect.left() + 6.0;
                 let cy = row_rect.center().y;
 
-                // Track # or play indicator
+                // Track # or animated 3-bar equalizer when currently playing
                 let num_rect = Rect::from_center_size(egui::pos2(x + idx_w * 0.4, cy), vec2(22.0, 22.0));
                 if resp.hovered() {
                     draw_icon(
@@ -128,6 +128,19 @@ pub fn show_track_table(
                         },
                         accent,
                     );
+                } else if is_current && is_playing {
+                    let t = ui.ctx().input(|i| i.time) as f32;
+                    for b in 0..3 {
+                        let phase = t * 5.2 + b as f32 * 1.6;
+                        let h = 4.0 + (phase.sin() * 0.5 + 0.5) * 9.0;
+                        let bx = num_rect.center().x - 5.5 + b as f32 * 4.5;
+                        let br = Rect::from_min_max(
+                            egui::pos2(bx, cy + 6.5 - h),
+                            egui::pos2(bx + 2.8, cy + 6.5),
+                        );
+                        ui.painter().rect_filled(br, 1.0, accent);
+                    }
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
                 } else if is_current {
                     draw_icon(ui, num_rect.shrink(5.0), Icon::Play, accent);
                 } else {
@@ -141,17 +154,14 @@ pub fn show_track_table(
                 }
                 x += idx_w + 6.0;
 
-                // Mini artwork thumbnail
+                // Rounded mini artwork thumbnail (zero widget overhead)
                 let art_size = 36.0;
                 let art_rect = Rect::from_center_size(egui::pos2(x + art_size * 0.5, cy), vec2(art_size, art_size));
                 if let Some(cache_key) = track.cover_cache_key() {
                     if let Some((tex, _)) = artwork.get(&cache_key) {
-                        ui.painter().image(
-                            tex.id(),
-                            art_rect,
-                            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
+                        egui::Image::from_texture(tex)
+                            .corner_radius(egui::CornerRadius::same(5))
+                            .paint_at(ui, art_rect);
                     } else {
                         placeholder_art(ui, art_rect, PALETTE.bg_elevated);
                         if artwork.should_request(&cache_key) {
