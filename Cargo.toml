@@ -1,6 +1,6 @@
 [package]
 name = "spotik"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2024"
 description = "Minimalist, high-performance native Spotify & local music client for Windows 11"
 license = "MIT"
@@ -91,6 +91,9 @@ raw-window-handle = "0.6"
 windows-sys = { version = "0.60", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_System_JobObjects",
+    "Win32_Security",
+    "Win32_System_Threading",
 ] }
 
 [target.'cfg(windows)'.build-dependencies]

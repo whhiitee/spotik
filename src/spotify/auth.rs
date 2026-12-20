@@ -174,16 +174,17 @@ async fn accept_oauth_code(
         }
 
         if let Some(err) = error {
+            let safe_err = html_escape(&err);
             let body = format!(
                 "<html><body style='background:#0c0c0e;color:#f5f5f7;font-family:Segoe UI,sans-serif;text-align:center;padding-top:18vh'>\
-                <h2>Authorization Cancelled</h2><p>{err}</p><p>You can close this tab.</p></body></html>"
+                <h2>Авторизация отменена</h2><p>{safe_err}</p><p>Эту вкладку можно закрыть.</p></body></html>"
             );
             let resp = format!(
                 "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             );
             let _ = stream.write_all(resp.as_bytes()).await;
-            bail!("Spotify authorization error: {err}");
+            bail!("Ошибка авторизации Spotify: {err}");
         }
 
         if state.as_deref() != Some(expected_state) {
@@ -280,4 +281,32 @@ pub async fn refresh_tokens(
         expires_at_unix: now + tr.expires_in,
         scope: tr.scope,
     })
+}
+
+fn html_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn html_escape_prevents_xss() {
+        assert_eq!(
+            html_escape("<script>alert('x\"&')</script>"),
+            "&lt;script&gt;alert(&#x27;x&quot;&amp;&#x27;)&lt;/script&gt;"
+        );
+    }
 }

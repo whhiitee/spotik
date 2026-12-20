@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -37,7 +38,6 @@ pub enum SoloistEvent {
         position_ms: Option<u64>,
         #[allow(dead_code)]
         duration_ms: Option<u64>,
-        #[allow(dead_code)]
         volume_percent: Option<u32>,
         shuffle: Option<bool>,
         repeat: Option<RepeatMode>,
@@ -46,9 +46,63 @@ pub enum SoloistEvent {
     Error(String),
 }
 
+#[cfg(windows)]
+struct KillOnDropJob(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for KillOnDropJob {}
+
+#[cfg(windows)]
+impl Drop for KillOnDropJob {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn attach_kill_on_close_job(child: &Child) -> Option<KillOnDropJob> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            windows_sys::Win32::Foundation::CloseHandle(job);
+            return None;
+        }
+        let assigned = AssignProcessToJobObject(job, child.as_raw_handle() as _);
+        if assigned == 0 {
+            windows_sys::Win32::Foundation::CloseHandle(job);
+            return None;
+        }
+        Some(KillOnDropJob(job))
+    }
+}
+
 /// Manages the official `soloist.exe` headless Spotify player process and its local WebSocket API.
 pub struct SoloistEngine {
     child: Option<Child>,
+    #[cfg(windows)]
+    _job: Option<KillOnDropJob>,
     cmd_tx: mpsc::UnboundedSender<String>,
 }
 
@@ -265,13 +319,17 @@ impl SoloistEngine {
         Ok(installed)
     }
 
-    /// Spawns `soloist.exe` with `--ws` enabled and connects to its local WebSocket server.
+    /// Spawns `soloist.exe` with `--ws` enabled, stores the API key safely via `setup-api-key`
+    /// over stdin (never on the command line), attaches it to a Windows Job Object, and connects WS.
+    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         binary: PathBuf,
         api_key: String,
         device_name: String,
         data_dir: PathBuf,
         cache_dir: PathBuf,
+        max_cache_mb: u64,
+        initial_volume: f32,
         proxy_url: Option<String>,
         event_tx: mpsc::UnboundedSender<SoloistEvent>,
     ) -> Result<Self> {
@@ -283,18 +341,53 @@ impl SoloistEngine {
             bail!("Не найден файл soloist.exe: {}", binary.display());
         }
 
+        // Save the API key through stdin (`setup-api-key`) so it never appears in process command lines.
+        let mut key_cmd = Command::new(&binary);
+        key_cmd
+            .args([
+                "setup-api-key",
+                "--data-dir",
+                &data_dir.to_string_lossy(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            key_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        if let Ok(mut key_child) = key_cmd.spawn() {
+            if let Some(mut stdin) = key_child.stdin.take() {
+                let _ = stdin.write_all(key.as_bytes());
+                let _ = stdin.write_all(b"\n");
+            }
+            let _ = key_child.wait();
+        }
+
         // Remove stale endpoint discovery files so we wait cleanly for the new instance.
         let addr_file = data_dir.join("ws.addr");
         let port_file = data_dir.join("ws.port");
         let _ = std::fs::remove_file(&addr_file);
         let _ = std::fs::remove_file(&port_file);
 
+        let cache_mb_arg = if max_cache_mb == 0 {
+            "0".to_string()
+        } else {
+            max_cache_mb.max(100).to_string()
+        };
+        let init_vol_arg = (initial_volume.clamp(0.0, 1.0) * 100.0)
+            .round()
+            .to_string();
+
         let mut cmd = Command::new(&binary);
         cmd.args([
             "-n",
             device_name.trim(),
-            "-k",
-            key,
+            "-z",
+            &cache_mb_arg,
+            "-i",
+            &init_vol_arg,
             "--ws",
             "127.0.0.1:0",
             "-D",
@@ -322,6 +415,9 @@ impl SoloistEngine {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("Не удалось запустить {}", binary.display()))?;
+
+        #[cfg(windows)]
+        let job = attach_kill_on_close_job(&child);
 
         // Wait up to 15s for Soloist to write ws.addr / ws.port.
         let ws_url = wait_for_ws_endpoint(&mut child, &addr_file, &port_file, Duration::from_secs(15))
@@ -368,6 +464,8 @@ impl SoloistEngine {
 
         Ok(Self {
             child: Some(child),
+            #[cfg(windows)]
+            _job: job,
             cmd_tx,
         })
     }

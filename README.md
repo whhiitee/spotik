@@ -2,84 +2,66 @@
 
 Минималистичный, производительный нативный клиент Spotify и локальной музыки для **Windows 11**, написанный на **Rust**.
 
-## Архитектурные решения и исследование экосистемы
+## Архитектура (v0.8.0)
 
-Перед выбором стека были изучены актуальные проекты:
-- **librespot (`0.8.0`)** — эталонная Rust-реализация протокола Spotify (OAuth PKCE, Connect, стриминг Ogg Vorbis).
-- **spotify-player / ncspot** — быстрые клиенты на Rust + `librespot` с минимальным потреблением RAM.
-- **Spotifast / Spotifine / Spotix** — современные нативные GUI-клиенты на Rust (`egui`/`iced`) без Electron/Chromium: ~40–150 MB RAM, мгновенный старт, ~0% CPU в простое.
-- **Spotube / Nuclear** — модульный подход с разделением источников метаданных и аудио.
-- **Spicetify** — подтверждает спрос на чистый интерфейс без рекомендательного шума, встроенный эквалайзер, синхронные тексты и горячие клавиши.
-
-### Почему выбран этот стек
-| Слой | Выбор | Причина |
+| Слой | Технология | Назначение |
 |---|---|---|
-| GUI | `eframe` + `egui` (`0.38`, `wgpu`/DX12) | Мгновенный запуск, нативный DX12, ~0% idle CPU благодаря умному repaint-планировщику |
-| Локальный аудио-движок | `rodio 0.21` + `symphonia` + `lofty 0.26` | Единый граф зависимостей с `librespot 0.8`, WASAPI, FLAC/MP3/OGG/OPUS/M4A/WAV |
-| DSP | Собственный 10-полосный peaking biquad EQ | Нулевые аллокации в аудио-потоке, 7 пресетов, скорость 0.5x–2.0x |
-| Spotify API & Auth | `reqwest 0.13` (`native-tls`/Schannel) + OAuth 2.0 PKCE | Без OpenSSL/CMake на Windows, авто-обновление токенов, хранение в Windows Credential Manager (`keyring`) |
-| Тексты песен | `lrclib.net` + LRC парсер + дисковый кэш | Синхронизированные тексты с автопрокруткой и перемоткой по клику |
-| Обложки | LRU-кэш текстур + дисковый кэш + извлечение акцентного цвета | Динамическая тема под текущий трек без лишней нагрузки на VRAM/RAM |
-| Windows 11 | DWM dark titlebar + rounded corners + SMTC (`souvlaki`) | Аппаратные медиа-клавиши, отображение трека на оверлее громкости |
+| GUI | `eframe` + `egui` (`0.38`, `wgpu`/DX12) | Мгновенный запуск, нативный DX12, шрифты `Segoe UI` / `Semibold` / `Consolas` |
+| Spotify аудио (основной) | **Spotify Soloist** (локальный WebSocket API) | Официальный headless-плеер Spotify, **24-bit/44.1 kHz Lossless**, без ошибок `AudioKey`, контроль через Windows Job Object |
+| Локальный аудио-движок | `rodio 0.21` + `symphonia` + `lofty 0.26` | WASAPI, `FLAC`/`MP3`/`OGG`/`OPUS`/`M4A`/`WAV`, 10-полосный peaking biquad EQ и 7 пресетов |
+| Spotify Web API & Auth | `reqwest 0.13` (`native-tls`, `socks`) + OAuth 2.0 PKCE | Плейлисты, любимые, поиск, Connect; защита callback HTML от XSS |
+| Безопасность | Windows Credential Manager (`keyring 4.2`) | OAuth-токены, `Soloist API Key` и `proxy_url` хранятся в системном хранилище (не в открытом `config.toml`) |
+| Автообновление | GitHub Releases API + Inno Setup | Живой прогресс-бар, строгая проверка `SHA-256`, работа через прокси и гарантированный автоперезапуск |
+| Тексты и обложки | `lrclib.net` + LRU-кэш + автолимит диска | Синхронизированные тексты с перемоткой по клику и динамический акцентный цвет |
+| Windows 11 | DWM dark titlebar + rounded corners + SMTC | Медиа-клавиши, фирменная иконка `.ico`, нативный проводник `rfd` |
 
-## Возможности
-- **Два источника в одном интерфейсе**: Spotify (библиотека, Liked Songs, плейлисты, альбомы, поиск, управление Spotify Connect устройствами) + локальные папки (`FLAC`, `MP3`, `OGG`, `OPUS`, `M4A`, `WAV`).
-- **Виртуализированные таблицы треков** (`ScrollArea::show_rows`) — плавно работают на библиотеках 10 000+ треков.
-- **10-полосный параметрический эквалайзер** + 7 пресетов (`Flat`, `Bass Boost`, `Vocal`, `Electronic`, `Rock`, `Acoustic`, `Late Night`) + регулировка скорости (0.5x–2.0x).
-- **Минималистичный аудио-визуализатор** в плеер-баре (без тяжёлых FFT-аллокаций).
-- **Синхронизированные тексты песен (LRCLIB)** с автоскроллом и перемоткой по клику.
-- **Command Palette (`Ctrl+K`)** для мгновенной навигации и запуска треков.
-- **Безопасность**: токены Spotify сохраняются в системном **Windows Credential Manager**, а не в открытом файле конфигурации.
-
-## Сборка и запуск
-
-```powershell
-# Проверка и тесты
-cargo test
-
-# Релизная сборка (оптимизирована по размеру и скорости)
-cargo build --release
-
-# Запуск
-.\target\release\spotik.exe
-```
-
-## Подключение Spotify (OAuth 2.0 PKCE)
-1. Создайте приложение в [Spotify Developer Dashboard](https://developer.spotify.com/dashboard) (в актуальном Development Mode требуется подписка Premium).
-2. Добавьте Redirect URI: `http://127.0.0.1:8888/callback`
-3. Откройте **Settings → Spotify Account** в Spotik, вставьте `Client ID` и нажмите **Sign in with Spotify (PKCE)**.
+## Быстрый старт (Мастер настройки)
+При первом запуске открывается **Мастер настройки Spotik** (также доступен с **Главной** и из **Настроек**):
+1. **Прокси** *(необязательно)*: `http://логин:пароль@ip:порт` или `socks5://...` — сохраняется в Windows Credential Manager и применяется к API, Soloist, обложкам, текстам и обновлениям.
+2. **Аккаунт Spotify**: создай приложение в [Spotify Developer Dashboard](https://developer.spotify.com/dashboard), добавь Redirect URI `http://127.0.0.1:8888/callback`, вставь `Client ID` и нажми **«Войти через Spotify»**.
+3. **Spotify Soloist**: нажми **«Скачать soloist.exe (1 клик)»** (скачивает официальный архив с CDN Spotify и распаковывает автоматически), создай **Soloist API Key**, вставь ключ и нажми **«Запустить Soloist»** (ключ передаётся безопасно через `stdin` команды `setup-api-key`).
 
 ## Горячие клавиши
-- `Space` — Play / Pause
-- `Ctrl + K` — Command Palette
-- `Left / Right` — перемотка ±5 секунд
-- `Ctrl + Left / Right` — предыдущий / следующий трек
-- `Ctrl + Up / Down` — громкость ±5%
-- `M` — Mute / Unmute
-- `L` — открыть/скрыть тексты песен
-- `Q` — открыть/скрыть очередь
+- `Space` — Пауза / Воспроизведение
+- `Ctrl + K` — Командная палитра
+- `Left / Right` — Перемотка ±5 сек
+- `Ctrl + Left / Right` — Предыдущий / следующий трек
+- `Ctrl + Up / Down` — Громкость ±5% *(также колесо мыши над ползунком громкости)*
+- `M` — Выключить / включить звук
+- `L` — Текст песни
+- `Q` — Очередь
+
+## Сборка и тесты
+```powershell
+# Тесты (включая опциональный legacy feature librespot)
+cargo test
+cargo test --features librespot
+
+# Релизная сборка
+cargo build --release
+```
+*(Опциональный устаревший движок `librespot` сохранён за флагом `--features librespot`.)*
 
 ## Структура проекта
-```
+```text
 src/
-├── main.rs            # Точка входа, Tokio runtime, eframe
-├── app.rs             # SpotikApp, асинхронный цикл событий, горячие клавиши, UI-панели
-├── theme.rs           # Тёмная палитра Windows 11 Obsidian и динамический акцент
+├── main.rs            # Точка входа, Tokio runtime, eframe и иконка окна
+├── app.rs             # SpotikApp, асинхронный цикл, мастер настройки, горячие клавиши
+├── theme.rs           # Палитра Obsidian, шрифты Windows 11, динамический акцент
 ├── models.rs          # Унифицированные доменные модели
-├── config.rs          # TOML-конфигурация и Windows Credential Manager
-├── cache.rs           # LRU-кэш обложек, дисковый кэш, извлечение доминантного цвета
-├── lyrics.rs          # Клиент LRCLIB, парсер LRC, дисковый кэш
-├── smtc.rs            # Windows 11 System Media Transport Controls (медиа-клавиши)
-├── audio/
-│   ├── mod.rs         # Локальный аудио-движок rodio + WASAPI + EqSource
-│   ├── eq.rs          # 10-полосный biquad-эквалайзер
-│   └── local.rs       # Рекурсивный сканер папок и извлечение тегов/обложек (lofty)
+├── config.rs          # TOML-конфиг, автолимит кэша и Windows Credential Manager
+├── updater.rs         # Автообновлятор со строгой проверкой SHA-256 и перезапуском
+├── cache.rs           # LRU-кэш обложек и извлечение доминантного цвета
+├── lyrics.rs          # Клиент LRCLIB, парсер LRC и дисковый кэш
+├── smtc.rs            # Windows 11 SMTC (медиа-клавиши)
+├── audio/             # rodio + WASAPI, 10-полосный biquad EQ и локальный сканер lofty
 ├── spotify/
-│   ├── mod.rs
-│   ├── auth.rs        # OAuth 2.0 PKCE loopback-сервер и обновление токенов
-│   └── api.rs         # Асинхронный Spotify Web API клиент с обработкой 429
+│   ├── auth.rs        # OAuth 2.0 PKCE + HTML-экранирование callback
+│   ├── api.rs         # Spotify Web API клиент с retry при 429
+│   ├── soloist.rs     # Spotify Soloist менеджер, stdin key, Job Object, WS API
+│   ├── librespot_engine.rs  # Опциональный legacy-движок (--features librespot)
+│   └── proxy_relay.rs # Локальный HTTP CONNECT-ретранслятор с Basic Auth
 └── ui/
-    ├── mod.rs
-    ├── icons.rs       # Векторные иконки через egui::Painter
-    └── track_table.rs # Виртуализированная таблица треков с сортировкой и контекстным меню
+    ├── icons.rs       # Векторные иконки
+    └── track_table.rs # Виртуализированная таблица треков
 ```

@@ -13,8 +13,8 @@ use crate::audio::LocalAudioEngine;
 use crate::audio::local::{load_local_index, save_local_index, scan_folders};
 use crate::cache::{ArtworkCache, DecodedArtwork, load_artwork_async};
 use crate::config::{
-    AppConfig, AppPaths, delete_tokens_secure, load_soloist_key_secure, load_tokens_secure,
-    save_soloist_key_secure, save_tokens_secure,
+    AppConfig, AppPaths, delete_tokens_secure, load_proxy_secure, load_soloist_key_secure,
+    load_tokens_secure, save_proxy_secure, save_soloist_key_secure, save_tokens_secure,
 };
 use crate::lyrics::fetch_lyrics;
 use crate::models::{
@@ -63,7 +63,8 @@ enum AppEvent {
     },
     SearchCompleted(SearchResults),
     DevicesLoaded(Vec<SpotifyDevice>),
-    RemoteStateUpdated(Option<RemotePlaybackState>),
+    RemoteStateUpdated(Box<Option<RemotePlaybackState>>),
+    CacheSizeComputed(f64),
     ArtworkDecoded {
         key: String,
         art: Option<DecodedArtwork>,
@@ -185,6 +186,7 @@ pub struct SpotikApp {
     update_banner_dismissed: bool,
 
     // UI state
+    cached_cache_mb: Option<f64>,
     show_onboarding: bool,
     view: AppView,
     sort_col: SortColumn,
@@ -197,7 +199,15 @@ pub struct SpotikApp {
 
 impl SpotikApp {
     pub fn new(cc: &eframe::CreationContext<'_>, rt: Arc<Runtime>, paths: AppPaths) -> Self {
-        let config = paths.load_config();
+        let mut config = paths.load_config();
+        // One-time migration: move legacy plaintext proxy_url from config.toml into Windows Credential Manager.
+        if let Some(secure_proxy) = load_proxy_secure() {
+            config.proxy_url = secure_proxy;
+        } else if !config.proxy_url.trim().is_empty() {
+            let _ = save_proxy_secure(&config.proxy_url);
+            let _ = paths.save_config(&config);
+        }
+        let local_liked_keys: HashSet<String> = config.local_liked_keys.iter().cloned().collect();
         let http = build_http_client(&config.proxy_url, 20);
 
         let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -258,7 +268,7 @@ impl SpotikApp {
             local_scanning: false,
             new_folder_input: String::new(),
             local_filter: String::new(),
-            local_liked_keys: HashSet::new(),
+            local_liked_keys,
             search_input: String::new(),
             search_results: SearchResults::default(),
             search_dirty_at: None,
@@ -274,6 +284,7 @@ impl SpotikApp {
             update_downloading: false,
             update_progress: None,
             update_banner_dismissed: false,
+            cached_cache_mb: None,
             show_onboarding: false,
             view: AppView::Home,
             sort_col: SortColumn::Default,
@@ -286,6 +297,9 @@ impl SpotikApp {
 
         // Apply Windows 11 dark titlebar & rounded corners via DWM.
         app.apply_windows11_chrome(cc);
+
+        // Enforce disk cache limit & compute initial cache size off the UI thread.
+        app.refresh_cache_size(true);
 
         // Auto-reconnect Spotify if tokens exist in Windows Credential Manager.
         if !app.config.spotify_client_id.trim().is_empty() {
@@ -382,9 +396,32 @@ impl SpotikApp {
         });
     }
 
+    fn refresh_cache_size(&self, enforce_limit: bool) {
+        let paths = self.paths.clone();
+        let max_mb = self.config.max_cache_mb;
+        let tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            let bytes = tokio::task::spawn_blocking(move || {
+                if enforce_limit {
+                    paths.enforce_cache_limit(max_mb);
+                }
+                paths.cache_size_bytes()
+            })
+            .await
+            .unwrap_or(0);
+            let mb = bytes as f64 / (1024.0 * 1024.0);
+            let _ = tx.send(AppEvent::CacheSizeComputed(mb));
+        });
+    }
+
     fn apply_proxy_settings(&mut self) {
+        let _ = save_proxy_secure(&self.config.proxy_url);
         self.config_dirty = true;
         self.http = build_http_client(&self.config.proxy_url, 20);
+        if self.soloist.is_some() || self.soloist_starting {
+            self.stop_soloist();
+            self.start_soloist();
+        }
         #[cfg(feature = "librespot")]
         {
             if let Some(p) = self.embedded_spotify.take() {
@@ -400,7 +437,7 @@ impl SpotikApp {
             }
         }
         let msg = if effective_proxy_url(&self.config.proxy_url).is_some() {
-            "Прокси применён ко всем запросам и обновлениям."
+            "Прокси сохранён в Credential Manager и применён."
         } else {
             "Прокси отключён (прямое подключение / системный прокси)."
         };
@@ -467,6 +504,12 @@ impl SpotikApp {
         let device_name = self.config.soloist_device_name.clone();
         let data_dir = self.paths.soloist_data_dir.clone();
         let cache_dir = self.paths.soloist_cache_dir.clone();
+        let max_cache_mb = self.config.max_cache_mb;
+        let initial_volume = if self.config.muted {
+            0.0
+        } else {
+            self.config.volume
+        };
         let proxy_url = effective_proxy_url(&self.config.proxy_url);
         let tx = self.event_tx.clone();
         let (s_tx, mut s_rx) = mpsc::unbounded_channel();
@@ -480,7 +523,15 @@ impl SpotikApp {
 
         self.rt.spawn(async move {
             match SoloistEngine::start(
-                binary, key, device_name, data_dir, cache_dir, proxy_url, s_tx,
+                binary,
+                key,
+                device_name,
+                data_dir,
+                cache_dir,
+                max_cache_mb,
+                initial_volume,
+                proxy_url,
+                s_tx,
             )
             .await
             {
@@ -915,7 +966,7 @@ impl SpotikApp {
                 }
                 if let Err(e) = self.local_audio.play_file(path) {
                     self.is_playing = false;
-                    self.show_toast(format!("Playback failed: {e}"), true);
+                    self.show_toast(format!("Ошибка воспроизведения: {e}"), true);
                     return;
                 }
                 self.is_playing = true;
@@ -970,7 +1021,7 @@ impl SpotikApp {
                 }
 
                 let Some(api) = self.spotify_api.clone() else {
-                    self.show_toast("Connect Spotify in Settings to play cloud tracks.", true);
+                    self.show_toast("Подключи Spotify в разделе «Настройки», чтобы играть треки из облака.", true);
                     return;
                 };
                 self.using_remote_spotify = true;
@@ -1140,7 +1191,13 @@ impl SpotikApp {
         } else if self.config.repeat == RepeatMode::All {
             0
         } else {
-            self.local_audio.stop();
+            if self.soloist_active {
+                if let Some(s) = &self.soloist {
+                    s.pause();
+                }
+            } else {
+                self.local_audio.stop();
+            }
             self.is_playing = false;
             self.position_ms = 0;
             return;
@@ -1259,6 +1316,8 @@ impl SpotikApp {
                         t.liked = now_liked;
                     }
                 }
+                self.config.local_liked_keys = self.local_liked_keys.iter().cloned().collect();
+                self.config_dirty = true;
             }
             TrackSource::Spotify { id, .. } => {
                 let new_liked = !track.liked;
@@ -1371,7 +1430,8 @@ impl SpotikApp {
                     self.search_results = res;
                 }
                 AppEvent::DevicesLoaded(d) => self.devices = d,
-                AppEvent::RemoteStateUpdated(state_opt) => {
+                AppEvent::RemoteStateUpdated(boxed_state) => {
+                    let state_opt = *boxed_state;
                     if self.using_remote_spotify {
                         if let Some(st) = state_opt {
                             self.is_playing = st.is_playing;
@@ -1434,6 +1494,9 @@ impl SpotikApp {
                     self.local_scanning = false;
                     self.show_toast(format!("Проиндексировано {count} локальных треков"), false);
                 }
+                AppEvent::CacheSizeComputed(mb) => {
+                    self.cached_cache_mb = Some(mb);
+                }
                 AppEvent::UpdateCheckFinished { manual, result } => {
                     self.update_checking = false;
                     match result {
@@ -1454,7 +1517,7 @@ impl SpotikApp {
                         }
                         Err(err) => {
                             if manual {
-                                self.show_toast(format!("Update check failed: {err}"), true);
+                                self.show_toast(format!("Не удалось проверить обновления: {err}"), true);
                             }
                         }
                     }
@@ -1469,7 +1532,7 @@ impl SpotikApp {
                             if let Err(e) = launch_installer(&path) {
                                 self.update_downloading = false;
                                 self.update_progress = None;
-                                self.show_toast(format!("Failed to start installer: {e}"), true);
+                                self.show_toast(format!("Не удалось запустить установщик: {e}"), true);
                             } else {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
@@ -1477,7 +1540,7 @@ impl SpotikApp {
                         Err(err) => {
                             self.update_downloading = false;
                             self.update_progress = None;
-                            self.show_toast(format!("Update download failed: {err}"), true);
+                            self.show_toast(format!("Не удалось скачать обновление: {err}"), true);
                         }
                     }
                 }
@@ -1525,6 +1588,7 @@ impl SpotikApp {
                     SoloistEvent::StateChanged {
                         is_playing,
                         position_ms,
+                        volume_percent,
                         shuffle,
                         repeat,
                         ..
@@ -1535,6 +1599,9 @@ impl SpotikApp {
                         if let Some(pos) = position_ms {
                             self.position_ms = pos;
                             self.last_position_sync = Instant::now();
+                        }
+                        if let Some(vol_pct) = volume_percent {
+                            self.config.volume = (vol_pct as f32 / 100.0).clamp(0.0, 1.0);
                         }
                         if let Some(sh) = shuffle {
                             self.config.shuffle = sh;
@@ -1741,7 +1808,7 @@ impl SpotikApp {
                     let tx = self.event_tx.clone();
                     self.rt.spawn(async move {
                         if let Ok(state) = api.get_playback_state().await {
-                            let _ = tx.send(AppEvent::RemoteStateUpdated(state));
+                            let _ = tx.send(AppEvent::RemoteStateUpdated(Box::new(state)));
                         }
                     });
                 }
@@ -2916,12 +2983,20 @@ impl SpotikApp {
 
                 // Cache & Storage
                 section_card(ui, "Кэш и хранилище", |ui| {
-                    let cache_mb = self.paths.cache_size_bytes() as f64 / (1024.0 * 1024.0);
+                    let cache_label = match self.cached_cache_mb {
+                        Some(mb) => format!("Размер кэша обложек и текстов: {mb:.1} МБ"),
+                        None => "Размер кэша обложек и текстов: расчёт…".to_string(),
+                    };
                     ui.horizontal(|ui| {
-                        ui.label(format!("Размер кэша обложек и текстов: {cache_mb:.1} МБ"));
+                        ui.label(cache_label);
+                        if ui.button("Пересчитать").clicked() {
+                            self.cached_cache_mb = None;
+                            self.refresh_cache_size(false);
+                        }
                         if ui.button("Очистить кэш").clicked() {
                             let _ = self.paths.clear_media_cache();
                             self.artwork.clear();
+                            self.cached_cache_mb = Some(0.0);
                             self.show_toast("Кэш обложек и текстов очищен.", false);
                         }
                     });
@@ -3298,15 +3373,20 @@ impl SpotikApp {
                     } else {
                         self.config.volume
                     };
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut vol, 0.0..=1.0)
-                                .show_value(false)
-                                .trailing_fill(true),
-                        )
-                        .changed()
-                    {
+                    let vol_resp = ui.add(
+                        egui::Slider::new(&mut vol, 0.0..=1.0)
+                            .show_value(false)
+                            .trailing_fill(true),
+                    );
+                    if vol_resp.changed() {
                         self.set_volume(vol, false);
+                    }
+                    if vol_resp.hovered() {
+                        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+                        if scroll_y.abs() > 1.0 {
+                            let step = if scroll_y > 0.0 { 0.04 } else { -0.04 };
+                            self.set_volume(self.config.volume + step, false);
+                        }
                     }
                     if icon_button(
                         ui,

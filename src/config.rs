@@ -24,10 +24,13 @@ pub struct AppConfig {
     pub max_cache_mb: u64,
     pub enable_smtc: bool,
     pub auto_check_updates: bool,
+    /// Legacy plaintext proxy field kept only for one-time migration into Windows Credential Manager.
+    #[serde(default, skip_serializing)]
     pub proxy_url: String,
     pub soloist_path: String,
     pub soloist_device_name: String,
     pub onboarding_dismissed: bool,
+    pub local_liked_keys: Vec<String>,
     pub recent_track_keys: Vec<String>,
 }
 
@@ -60,6 +63,7 @@ impl Default for AppConfig {
             soloist_path: String::new(),
             soloist_device_name: "Spotik".to_string(),
             onboarding_dismissed: false,
+            local_liked_keys: Vec::new(),
             recent_track_keys: Vec::new(),
         }
     }
@@ -150,6 +154,49 @@ impl AppPaths {
         }
         Ok(())
     }
+
+    /// Evicts oldest cached cover/lyric files if total disk usage exceeds `max_mb`.
+    pub fn enforce_cache_limit(&self, max_mb: u64) {
+        if max_mb == 0 {
+            return;
+        }
+        let max_bytes = max_mb.saturating_mul(1024 * 1024);
+        let mut files = Vec::new();
+        let mut total: u64 = 0;
+
+        for dir in [&self.covers_dir, &self.lyrics_dir] {
+            if !dir.exists() {
+                continue;
+            }
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.filter_map(|e| e.ok()) {
+                    if let Ok(meta) = entry.metadata() {
+                        if meta.is_file() {
+                            let len = meta.len();
+                            let modified = meta
+                                .modified()
+                                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                            total = total.saturating_add(len);
+                            files.push((entry.path(), len, modified));
+                        }
+                    }
+                }
+            }
+        }
+
+        if total <= max_bytes {
+            return;
+        }
+        files.sort_by_key(|(_, _, modified)| *modified);
+        for (path, len, _) in files {
+            if total <= max_bytes {
+                break;
+            }
+            if std::fs::remove_file(path).is_ok() {
+                total = total.saturating_sub(len);
+            }
+        }
+    }
 }
 
 /// Stored OAuth token bundle.
@@ -175,6 +222,27 @@ impl StoredTokens {
 const KEYRING_SERVICE: &str = "spotik-desktop";
 const KEYRING_USER: &str = "spotify-oauth-tokens";
 const KEYRING_SOLOIST_KEY: &str = "spotify-soloist-api-key";
+const KEYRING_PROXY_URL: &str = "spotify-proxy-url";
+
+pub fn save_proxy_secure(proxy: &str) -> Result<()> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_PROXY_URL)?;
+    if proxy.trim().is_empty() {
+        let _ = entry.delete_credential();
+    } else {
+        entry.set_password(proxy.trim())?;
+    }
+    Ok(())
+}
+
+pub fn load_proxy_secure() -> Option<String> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_PROXY_URL).ok()?;
+    let val = entry.get_password().ok()?;
+    if val.trim().is_empty() {
+        None
+    } else {
+        Some(val)
+    }
+}
 
 pub fn save_soloist_key_secure(key: &str) -> Result<()> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_SOLOIST_KEY)?;

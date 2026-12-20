@@ -193,25 +193,29 @@ pub async fn download_update(
     let _ = progress_tx.send(UpdateProgress::Verifying);
 
     if let Some(ref sums_url) = info.checksums_url {
-        if let Ok(sums_resp) = dl_client
+        let sums_resp = dl_client
             .get(sums_url)
             .header("User-Agent", format!("Spotik/{APP_VERSION}"))
             .send()
             .await
-        {
-            if sums_resp.status().is_success() {
-                if let Ok(sums_text) = sums_resp.text().await {
-                    if let Some(expected) = find_expected_sha256(&sums_text, &info.installer_name) {
-                        let actual = hex_sha256(&bytes);
-                        if !actual.eq_ignore_ascii_case(&expected) {
-                            bail!(
-                                "Ошибка контрольной суммы SHA-256 для {}",
-                                info.installer_name
-                            );
-                        }
-                    }
-                }
-            }
+            .context("Не удалось загрузить SHA256SUMS.txt для проверки целостности")?
+            .error_for_status()
+            .context("Сервер вернул ошибку при загрузке SHA256SUMS.txt")?;
+
+        let sums_text = sums_resp
+            .text()
+            .await
+            .context("Не удалось прочитать SHA256SUMS.txt")?;
+
+        let expected = find_expected_sha256(&sums_text, &info.installer_name)
+            .with_context(|| format!("В SHA256SUMS.txt нет записи для {}", info.installer_name))?;
+
+        let actual = hex_sha256(&bytes);
+        if !actual.eq_ignore_ascii_case(&expected) {
+            bail!(
+                "Ошибка контрольной суммы SHA-256 для {}",
+                info.installer_name
+            );
         }
     }
 
