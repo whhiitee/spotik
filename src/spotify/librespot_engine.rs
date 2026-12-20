@@ -24,6 +24,8 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use crate::models::AudioQuality;
+#[cfg(feature = "librespot")]
+use crate::spotify::proxy_relay::LocalProxyRelay;
 
 #[derive(Debug, Clone)]
 pub enum LibrespotEvent {
@@ -38,6 +40,7 @@ pub enum LibrespotEvent {
 #[cfg(feature = "librespot")]
 pub struct EmbeddedSpotifyPlayer {
     _session: Session,
+    _proxy_relay: Option<LocalProxyRelay>,
     spirc: Spirc,
     player: Arc<Player>,
     mixer: Arc<dyn Mixer>,
@@ -76,6 +79,7 @@ impl EmbeddedSpotifyPlayer {
             ap_port: Some(443),
             ..Default::default()
         };
+        let mut proxy_relay = None;
         if let Some(proxy_str) = proxy_url.filter(|s| !s.trim().is_empty()) {
             let trimmed = proxy_str.trim();
             if trimmed.to_ascii_lowercase().starts_with("socks") {
@@ -83,7 +87,9 @@ impl EmbeddedSpotifyPlayer {
                     "librespot supports HTTP/HTTPS CONNECT proxies only; ignoring SOCKS proxy '{trimmed}'"
                 );
             } else if let Ok(parsed) = url::Url::parse(trimmed) {
-                session_config.proxy = Some(parsed);
+                let (relay, effective_url) = LocalProxyRelay::start_if_needed(parsed).await?;
+                proxy_relay = relay;
+                session_config.proxy = Some(effective_url);
             }
         }
 
@@ -184,6 +190,7 @@ impl EmbeddedSpotifyPlayer {
 
         Ok(Self {
             _session: session,
+            _proxy_relay: proxy_relay,
             spirc,
             player,
             mixer,
