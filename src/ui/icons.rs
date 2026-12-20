@@ -13,7 +13,9 @@ pub enum Icon {
     Heart { filled: bool },
     Volume { level: f32, muted: bool },
     Search,
+    #[allow(dead_code)]
     Home,
+    #[allow(dead_code)]
     Folder,
     Lyrics,
     Queue,

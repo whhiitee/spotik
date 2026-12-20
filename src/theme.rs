@@ -37,9 +37,9 @@ pub const PALETTE: Palette = Palette {
     danger: Color32::from_rgb(235, 87, 87),
 };
 
-pub const SIDEBAR_WIDTH: f32 = 200.0;
-pub const SIDEBAR_WIDTH_COMPACT: f32 = 58.0;
-pub const PLAYER_BAR_HEIGHT: f32 = 74.0;
+pub const SIDEBAR_WIDTH: f32 = 236.0;
+pub const SIDEBAR_WIDTH_COMPACT: f32 = 68.0;
+pub const PLAYER_BAR_HEIGHT: f32 = 86.0;
 
 /// Loads native Windows 11 Segoe UI / Segoe UI Semibold / Consolas fonts so Cyrillic & Latin render razor-sharp.
 pub fn install_windows_fonts(ctx: &egui::Context) {
@@ -174,18 +174,18 @@ pub fn apply_theme(ctx: &egui::Context, accent: Color32) {
 
     style.visuals = visuals;
     style.text_styles = [
-        (TextStyle::Heading, FontId::new(22.0, FontFamily::Proportional)),
-        (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
-        (TextStyle::Button, FontId::new(12.5, FontFamily::Proportional)),
-        (TextStyle::Small, FontId::new(11.0, FontFamily::Proportional)),
-        (TextStyle::Monospace, FontId::new(11.5, FontFamily::Monospace)),
+        (TextStyle::Heading, FontId::new(26.0, FontFamily::Proportional)),
+        (TextStyle::Body, FontId::new(14.5, FontFamily::Proportional)),
+        (TextStyle::Button, FontId::new(13.5, FontFamily::Proportional)),
+        (TextStyle::Small, FontId::new(12.0, FontFamily::Proportional)),
+        (TextStyle::Monospace, FontId::new(12.5, FontFamily::Monospace)),
     ]
     .into();
-    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-    style.spacing.button_padding = egui::vec2(12.0, 6.0);
-    style.spacing.window_margin = Margin::same(14);
-    style.spacing.slider_width = 108.0;
-    style.spacing.scroll.bar_width = 6.0;
+    style.spacing.item_spacing = egui::vec2(8.0, 7.0);
+    style.spacing.button_padding = egui::vec2(14.0, 7.0);
+    style.spacing.window_margin = Margin::same(16);
+    style.spacing.slider_width = 116.0;
+    style.spacing.scroll.bar_width = 7.0;
     style.spacing.scroll.floating = true;
 
     ctx.set_style_of(egui::Theme::Dark, style);

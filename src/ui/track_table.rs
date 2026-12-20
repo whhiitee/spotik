@@ -55,18 +55,18 @@ pub fn show_track_table(
         });
     }
 
-    let total_w = (ui.available_width() - 10.0).max(220.0);
-    let idx_w = 34.0;
-    let like_w = 32.0;
-    let dur_w = 56.0;
-    let rem_w = (total_w - idx_w - like_w - dur_w - 28.0).max(180.0);
-    let title_w = rem_w * 0.44;
+    let total_w = (ui.available_width() - 16.0).max(260.0);
+    let idx_w = 38.0;
+    let like_w = 36.0;
+    let dur_w = 62.0;
+    let rem_w = (total_w - idx_w - like_w - dur_w - 30.0).max(200.0);
+    let title_w = rem_w * 0.45;
     let artist_w = rem_w * 0.28;
-    let album_w = rem_w * 0.28;
+    let album_w = rem_w * 0.27;
 
     // Header row — aligned using the exact same column x-coordinates as the data rows.
-    let (header_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
-    let mut hx = header_rect.left() + 6.0;
+    let (header_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+    let mut hx = header_rect.left() + 8.0;
     let hcy = header_rect.center().y;
 
     header_cell(ui, Rect::from_min_max(egui::pos2(hx, header_rect.top()), egui::pos2(hx + idx_w, header_rect.bottom())), "#", false, egui::Align2::CENTER_CENTER, SortColumn::Default, sort_col, sort_asc);
@@ -77,20 +77,20 @@ pub fn show_track_table(
     hx += artist_w + 6.0;
     header_cell(ui, Rect::from_min_max(egui::pos2(hx, header_rect.top()), egui::pos2(hx + album_w, header_rect.bottom())), "АЛЬБОМ", true, egui::Align2::LEFT_CENTER, SortColumn::Album, sort_col, sort_asc);
     hx += album_w + 6.0 + like_w + 6.0;
-    header_cell(ui, Rect::from_min_max(egui::pos2(hx, header_rect.top()), egui::pos2(hx + dur_w - 10.0, header_rect.bottom())), "ВРЕМЯ", true, egui::Align2::RIGHT_CENTER, SortColumn::Duration, sort_col, sort_asc);
+    header_cell(ui, Rect::from_min_max(egui::pos2(hx, header_rect.top()), egui::pos2(hx + dur_w - 8.0, header_rect.bottom())), "ВРЕМЯ", true, egui::Align2::RIGHT_CENTER, SortColumn::Duration, sort_col, sort_asc);
     let _ = hcy;
     ui.add_space(4.0);
     let sep_rect = ui.available_rect_before_wrap();
     ui.painter().line_segment(
         [
             egui::pos2(sep_rect.left(), sep_rect.top()),
-            egui::pos2(sep_rect.right(), sep_rect.top()),
+            egui::pos2(sep_rect.right() - 12.0, sep_rect.top()),
         ],
         egui::Stroke::new(1.0, PALETTE.border_subtle),
     );
     ui.add_space(4.0);
 
-    let row_height = 46.0;
+    let row_height = 56.0;
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show_rows(ui, row_height, indices.len(), |ui, row_range| {
@@ -99,24 +99,28 @@ pub fn show_track_table(
                 let track = &tracks[real_idx];
                 let is_current = current_track_key == Some(track.key().as_str());
 
-                let (row_rect, resp) = ui.allocate_exact_size(
+                let (full_row_rect, resp) = ui.allocate_exact_size(
                     vec2(ui.available_width(), row_height),
                     Sense::click(),
+                );
+                let row_rect = Rect::from_min_max(
+                    full_row_rect.min,
+                    egui::pos2(full_row_rect.right() - 12.0, full_row_rect.bottom()),
                 );
 
                 if resp.hovered() {
                     ui.painter()
-                        .rect_filled(row_rect, 6.0, PALETTE.bg_hover);
+                        .rect_filled(row_rect, 8.0, PALETTE.bg_hover);
                 } else if is_current {
                     ui.painter()
-                        .rect_filled(row_rect, 6.0, with_alpha(accent, 24));
+                        .rect_filled(row_rect, 8.0, with_alpha(accent, 26));
                 }
 
-                let mut x = row_rect.left() + 6.0;
+                let mut x = row_rect.left() + 8.0;
                 let cy = row_rect.center().y;
 
                 // Track # or animated 3-bar equalizer when currently playing
-                let num_rect = Rect::from_center_size(egui::pos2(x + idx_w * 0.4, cy), vec2(22.0, 22.0));
+                let num_rect = Rect::from_center_size(egui::pos2(x + idx_w * 0.5, cy), vec2(24.0, 24.0));
                 if resp.hovered() {
                     draw_icon(
                         ui,
@@ -132,35 +136,35 @@ pub fn show_track_table(
                     let t = ui.ctx().input(|i| i.time) as f32;
                     for b in 0..3 {
                         let phase = t * 5.2 + b as f32 * 1.6;
-                        let h = 4.0 + (phase.sin() * 0.5 + 0.5) * 9.0;
-                        let bx = num_rect.center().x - 5.5 + b as f32 * 4.5;
+                        let h = 5.0 + (phase.sin() * 0.5 + 0.5) * 11.0;
+                        let bx = num_rect.center().x - 6.0 + b as f32 * 4.8;
                         let br = Rect::from_min_max(
-                            egui::pos2(bx, cy + 6.5 - h),
-                            egui::pos2(bx + 2.8, cy + 6.5),
+                            egui::pos2(bx, cy + 7.5 - h),
+                            egui::pos2(bx + 3.0, cy + 7.5),
                         );
-                        ui.painter().rect_filled(br, 1.0, accent);
+                        ui.painter().rect_filled(br, 1.5, accent);
                     }
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
                 } else if is_current {
                     draw_icon(ui, num_rect.shrink(5.0), Icon::Play, accent);
                 } else {
                     ui.painter().text(
-                        egui::pos2(x + idx_w * 0.4, cy),
+                        egui::pos2(x + idx_w * 0.5, cy),
                         egui::Align2::CENTER_CENTER,
                         format!("{}", visible_row + 1),
-                        egui::FontId::proportional(12.0),
+                        egui::FontId::proportional(13.0),
                         PALETTE.text_muted,
                     );
                 }
                 x += idx_w + 6.0;
 
                 // Rounded mini artwork thumbnail (zero widget overhead)
-                let art_size = 36.0;
+                let art_size = 42.0;
                 let art_rect = Rect::from_center_size(egui::pos2(x + art_size * 0.5, cy), vec2(art_size, art_size));
                 if let Some(cache_key) = track.cover_cache_key() {
                     if let Some((tex, _)) = artwork.get(&cache_key) {
                         egui::Image::from_texture(tex)
-                            .corner_radius(egui::CornerRadius::same(5))
+                            .corner_radius(egui::CornerRadius::same(6))
                             .paint_at(ui, art_rect);
                     } else {
                         placeholder_art(ui, art_rect, PALETTE.bg_elevated);
@@ -172,30 +176,43 @@ pub fn show_track_table(
                     placeholder_art(ui, art_rect, PALETTE.bg_elevated);
                 }
 
-                // Title
-                let text_x = x + art_size + 10.0;
-                let max_title_w = (title_w - art_size - 14.0).max(60.0);
+                // Title (clean: omit repetitive "Spotify" label; show local codec info only)
+                let text_x = x + art_size + 12.0;
+                let max_title_w = (title_w - art_size - 16.0).max(60.0);
                 let title_color = if is_current {
                     accent
                 } else {
                     PALETTE.text_primary
                 };
-                draw_clipped_text(
-                    ui,
-                    egui::pos2(text_x, cy - 8.0),
-                    max_title_w,
-                    &track.title,
-                    13.5,
-                    title_color,
-                );
-                if let Some(codec) = &track.codec_info {
+                let local_sub = track
+                    .codec_info
+                    .as_deref()
+                    .filter(|c| !c.eq_ignore_ascii_case("Spotify") && !c.trim().is_empty());
+                if let Some(codec) = local_sub {
                     draw_clipped_text(
                         ui,
-                        egui::pos2(text_x, cy + 8.0),
+                        egui::pos2(text_x, cy - 8.5),
+                        max_title_w,
+                        &track.title,
+                        14.5,
+                        title_color,
+                    );
+                    draw_clipped_text(
+                        ui,
+                        egui::pos2(text_x, cy + 9.5),
                         max_title_w,
                         codec,
-                        10.5,
+                        11.5,
                         PALETTE.text_muted,
+                    );
+                } else {
+                    draw_clipped_text(
+                        ui,
+                        egui::pos2(text_x, cy),
+                        max_title_w,
+                        &track.title,
+                        14.5,
+                        title_color,
                     );
                 }
                 x += title_w + 6.0;
@@ -206,7 +223,7 @@ pub fn show_track_table(
                     egui::pos2(x, cy),
                     artist_w - 6.0,
                     &track.artist,
-                    12.5,
+                    13.5,
                     PALETTE.text_secondary,
                 );
                 x += artist_w + 6.0;
@@ -217,13 +234,13 @@ pub fn show_track_table(
                     egui::pos2(x, cy),
                     album_w - 6.0,
                     &track.album,
-                    12.5,
+                    13.0,
                     PALETTE.text_muted,
                 );
                 x += album_w + 6.0;
 
                 // Like button
-                let like_rect = Rect::from_center_size(egui::pos2(x + like_w * 0.5, cy), vec2(22.0, 22.0));
+                let like_rect = Rect::from_center_size(egui::pos2(x + like_w * 0.5, cy), vec2(26.0, 26.0));
                 let like_resp = ui.interact(like_rect, ui.scope_id().with(("like", real_idx)), Sense::click());
                 let heart_color = if track.liked {
                     accent
@@ -234,7 +251,7 @@ pub fn show_track_table(
                 };
                 draw_icon(
                     ui,
-                    like_rect.shrink(4.0),
+                    like_rect.shrink(4.5),
                     Icon::Heart {
                         filled: track.liked,
                     },
@@ -247,10 +264,10 @@ pub fn show_track_table(
 
                 // Duration
                 ui.painter().text(
-                    egui::pos2(x + dur_w - 10.0, cy),
+                    egui::pos2(x + dur_w - 8.0, cy),
                     egui::Align2::RIGHT_CENTER,
                     format_duration_ms(track.duration_ms),
-                    egui::FontId::monospace(11.5),
+                    egui::FontId::monospace(12.5),
                     PALETTE.text_muted,
                 );
 
@@ -329,7 +346,7 @@ fn header_cell(
         anchor,
         align,
         text,
-        egui::FontId::proportional(10.5),
+        egui::FontId::proportional(11.0),
         color,
     );
 

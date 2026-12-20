@@ -34,8 +34,8 @@ fn main() -> Result<()> {
     let icon = load_app_icon();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Spotik")
-        .with_inner_size([1040.0, 660.0])
-        .with_min_inner_size([760.0, 500.0]);
+        .with_inner_size([1180.0, 740.0])
+        .with_min_inner_size([860.0, 560.0]);
     if let Some(icon_data) = icon {
         viewport = viewport.with_icon(icon_data);
     }
