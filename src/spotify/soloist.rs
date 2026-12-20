@@ -43,6 +43,7 @@ pub enum SoloistEvent {
         shuffle: Option<bool>,
         repeat: Option<RepeatMode>,
     },
+    EndOfTrack,
     Disconnected,
     Error(String),
 }
@@ -137,14 +138,13 @@ impl SoloistEngine {
             }
         }
 
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent() {
                 let beside = dir.join("soloist.exe");
                 if beside.is_file() {
                     return Some(beside);
                 }
             }
-        }
 
         if let Ok(path_var) = std::env::var("PATH") {
             for dir in std::env::split_paths(&path_var) {
@@ -227,13 +227,21 @@ impl SoloistEngine {
 
             let zip_esc = src.to_string_lossy().replace('\'', "''");
             let out_esc = temp_extract.to_string_lossy().replace('\'', "''");
-            let status = Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    &format!("Expand-Archive -LiteralPath '{zip_esc}' -DestinationPath '{out_esc}' -Force"),
-                ])
+            let mut ps_cmd = Command::new("powershell.exe");
+            ps_cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &format!("Expand-Archive -LiteralPath '{zip_esc}' -DestinationPath '{out_esc}' -Force"),
+            ]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                ps_cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let status = ps_cmd
                 .status()
                 .context("Не удалось распаковать архив Soloist")?;
 
@@ -342,47 +350,54 @@ impl SoloistEngine {
             bail!("Не найден файл soloist.exe: {}", binary.display());
         }
 
-        // Stop any stale soloist.exe left behind for this data directory (e.g. from older builds).
-        stop_stale_instance(data_dir.as_path());
+        // Run stale-instance cleanup & stdin `setup-api-key` off the async worker pool.
+        let binary_for_setup = binary.clone();
+        let data_dir_for_setup = data_dir.clone();
+        let key_owned = key.to_string();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            stop_stale_instance(data_dir_for_setup.as_path());
 
-        // Save the API key through stdin (`setup-api-key`) so it never appears in process command lines.
-        let mut key_cmd = Command::new(&binary);
-        key_cmd
-            .args([
-                "setup-api-key",
-                "--data-dir",
-                &data_dir.to_string_lossy(),
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            key_cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut key_child = key_cmd
-            .spawn()
-            .with_context(|| format!("Не удалось запустить {} setup-api-key", binary.display()))?;
-        if let Some(mut stdin) = key_child.stdin.take() {
-            let _ = stdin.write_all(key.as_bytes());
-            let _ = stdin.write_all(b"\n");
-        }
-        let key_out = key_child
-            .wait_with_output()
-            .context("Ошибка сохранения Soloist API Key")?;
-        if !key_out.status.success() {
-            let detail = sanitize_secret(
-                &String::from_utf8_lossy(&key_out.stderr),
-                key,
-            );
-            let msg = if detail.is_empty() {
-                format!("setup-api-key завершился с кодом {}", key_out.status)
-            } else {
-                format!("setup-api-key: {detail}")
-            };
-            bail!("{msg}");
-        }
+            let mut key_cmd = Command::new(&binary_for_setup);
+            key_cmd
+                .args([
+                    "setup-api-key",
+                    "--data-dir",
+                    &data_dir_for_setup.to_string_lossy(),
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                key_cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let mut key_child = key_cmd.spawn().with_context(|| {
+                format!("Не удалось запустить {} setup-api-key", binary_for_setup.display())
+            })?;
+            if let Some(mut stdin) = key_child.stdin.take() {
+                let _ = stdin.write_all(key_owned.as_bytes());
+                let _ = stdin.write_all(b"\n");
+            }
+            let key_out = key_child
+                .wait_with_output()
+                .context("Ошибка сохранения Soloist API Key")?;
+            if !key_out.status.success() {
+                let detail = sanitize_secret(
+                    &String::from_utf8_lossy(&key_out.stderr),
+                    &key_owned,
+                );
+                let msg = if detail.is_empty() {
+                    format!("setup-api-key завершился с кодом {}", key_out.status)
+                } else {
+                    format!("setup-api-key: {detail}")
+                };
+                bail!("{msg}");
+            }
+            Ok(())
+        })
+        .await
+        .context("Внутренняя ошибка инициализации Soloist")??;
 
         // Remove stale endpoint discovery files so we wait cleanly for the new instance.
         let addr_file = data_dir.join("ws.addr");
@@ -676,11 +691,10 @@ async fn wait_for_ws_endpoint(
         if let (Ok(addr_raw), Ok(port_raw)) = (
             std::fs::read_to_string(addr_file),
             std::fs::read_to_string(port_file),
-        ) {
-            if let Some(url) = format_ws_url(&addr_raw, &port_raw) {
+        )
+            && let Some(url) = format_ws_url(&addr_raw, &port_raw) {
                 return Ok(url);
             }
-        }
 
         if tokio::time::Instant::now() >= deadline {
             let stderr = stderr_tail
@@ -713,6 +727,14 @@ pub fn format_ws_url(addr_raw: &str, port_raw: &str) -> Option<String> {
 
 pub fn parse_soloist_message(text: &str) -> Option<SoloistEvent> {
     let v: Value = serde_json::from_str(text).ok()?;
+    let ev_type = v
+        .get("type")
+        .or_else(|| v.get("event"))
+        .and_then(|x| x.as_str())
+        .unwrap_or_default();
+    if matches!(ev_type, "end_of_track" | "track_finished" | "track_ended") {
+        return Some(SoloistEvent::EndOfTrack);
+    }
     let state = if v.get("state").is_some() {
         &v["state"]
     } else {
@@ -768,6 +790,18 @@ pub fn parse_soloist_message(text: &str) -> Option<SoloistEvent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_soloist_end_of_track_event() {
+        assert!(matches!(
+            parse_soloist_message(r#"{"type":"end_of_track"}"#),
+            Some(SoloistEvent::EndOfTrack)
+        ));
+        assert!(matches!(
+            parse_soloist_message(r#"{"event":"track_finished"}"#),
+            Some(SoloistEvent::EndOfTrack)
+        ));
+    }
 
     #[test]
     fn formats_soloist_ws_url_cleanly() {

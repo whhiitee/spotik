@@ -192,7 +192,10 @@ pub async fn download_update(
 
     let _ = progress_tx.send(UpdateProgress::Verifying);
 
-    if let Some(ref sums_url) = info.checksums_url {
+    let Some(ref sums_url) = info.checksums_url else {
+        bail!("В релизе {} отсутствует файл SHA256SUMS.txt — установка отменена ради безопасности.", info.tag_name);
+    };
+    {
         let sums_resp = dl_client
             .get(sums_url)
             .header("User-Agent", format!("Spotik/{APP_VERSION}"))
@@ -219,7 +222,12 @@ pub async fn download_update(
         }
     }
 
-    let out_path = std::env::temp_dir().join(&info.installer_name);
+    let safe_name = std::path::Path::new(&info.installer_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .context("Некорректное имя файла установщика")?;
+    let out_path = std::env::temp_dir().join(safe_name);
     tokio::fs::write(&out_path, &bytes)
         .await
         .context("Не удалось сохранить установщик во временную папку")?;
@@ -238,15 +246,20 @@ pub fn launch_installer(path: &std::path::Path) -> Result<()> {
         .to_ascii_lowercase();
 
     if name.contains("setup") {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
         let installer_escaped = path.to_string_lossy().replace('\'', "''");
         let current_exe = std::env::current_exe()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| "%LOCALAPPDATA%\\Programs\\Spotik\\spotik.exe".to_string());
         let exe_escaped = current_exe.replace('\'', "''");
+        let pid = std::process::id();
 
-        // Detached helper waits for the current app to close, runs silent install, then relaunches Spotik.
+        // Detached helper waits for this exact Spotik PID to exit, runs silent install, then relaunches Spotik.
         let ps_script = format!(
-            "Start-Sleep -Milliseconds 700; \
+            "Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue; \
+             Start-Sleep -Milliseconds 250; \
              $p = Start-Process -FilePath '{installer_escaped}' -ArgumentList '/VERYSILENT','/CLOSEAPPLICATIONS','/NORESTART' -Wait -PassThru; \
              $target = '{exe_escaped}'; \
              if (-not (Test-Path $target)) {{ $target = Join-Path $env:LOCALAPPDATA 'Programs\\Spotik\\spotik.exe' }}; \
@@ -262,6 +275,7 @@ pub fn launch_installer(path: &std::path::Path) -> Result<()> {
                 "-Command",
                 &ps_script,
             ])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .context("Не удалось запустить установщик обновления")?;
     } else {
@@ -278,10 +292,22 @@ pub fn launch_installer(path: &std::path::Path) -> Result<()> {
 
 pub fn find_expected_sha256(sums_text: &str, filename: &str) -> Option<String> {
     for line in sums_text.lines() {
-        let mut parts = line.split_whitespace();
-        let hash = parts.next()?;
-        let name = parts.next()?.trim_start_matches('*');
-        if name.eq_ignore_ascii_case(filename) && hash.len() == 64 {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(name_raw) = parts.next() else {
+            continue;
+        };
+        let name = name_raw.trim_start_matches('*');
+        if name.eq_ignore_ascii_case(filename)
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return Some(hash.to_string());
         }
     }
@@ -314,7 +340,10 @@ mod tests {
     #[test]
     fn parses_sha256_sums_manifest() {
         let sample = "\
+# Release checksums
+
 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  Spotik-Setup-0.2.0-x64.exe
+not-a-valid-hash  fake.exe
 fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *spotik-0.2.0-x64-portable.exe
 ";
         assert_eq!(
@@ -325,6 +354,7 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *spotik-0.2.0-x
             find_expected_sha256(sample, "spotik-0.2.0-x64-portable.exe").as_deref(),
             Some("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")
         );
+        assert_eq!(find_expected_sha256(sample, "fake.exe"), None);
         assert_eq!(find_expected_sha256(sample, "missing.exe"), None);
     }
 }

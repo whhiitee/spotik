@@ -31,14 +31,36 @@ impl Default for SharedDspState {
     }
 }
 
-/// Rodio Source adapter that applies real-time 10-band biquad EQ & feeds live energy bars.
+/// Log-spaced center frequencies (Hz) for the 16-bar Goertzel spectrum visualizer.
+const SPECTRUM_FREQS_HZ: [f32; 16] = [
+    50.0, 80.0, 125.0, 190.0, 280.0, 420.0, 620.0, 900.0, 1300.0, 1900.0, 2700.0, 3900.0, 5600.0,
+    8000.0, 11200.0, 15000.0,
+];
+const SPECTRUM_BLOCK_FRAMES: usize = 256;
+
+/// Rodio Source adapter that applies real-time 10-band biquad EQ & computes 16-band frequency spectrum.
 struct EqSource<S> {
     inner: S,
     eq: TenBandEq,
     shared: Arc<Mutex<SharedDspState>>,
+    channels: usize,
+    sample_rate: f32,
     channel_idx: usize,
-    sample_count: usize,
-    band_acc: [f32; 16],
+    frame_acc: f32,
+    mono_buf: [f32; SPECTRUM_BLOCK_FRAMES],
+    frame_count: usize,
+    goertzel_coeff: [f32; 16],
+}
+
+fn compute_goertzel_coeffs(sample_rate: f32) -> [f32; 16] {
+    let mut coeffs = [0.0_f32; 16];
+    let sr = sample_rate.max(8000.0);
+    for (i, &freq) in SPECTRUM_FREQS_HZ.iter().enumerate() {
+        let clamped = freq.min(sr * 0.45);
+        let omega = 2.0 * std::f32::consts::PI * clamped / sr;
+        coeffs[i] = 2.0 * omega.cos();
+    }
+    coeffs
 }
 
 impl<S> EqSource<S>
@@ -47,14 +69,18 @@ where
 {
     fn new(inner: S, shared: Arc<Mutex<SharedDspState>>) -> Self {
         let sr = inner.sample_rate() as f32;
-        let ch = inner.channels() as usize;
+        let ch = inner.channels().max(1) as usize;
         Self {
             inner,
             eq: TenBandEq::new(sr, ch),
             shared,
+            channels: ch,
+            sample_rate: sr,
             channel_idx: 0,
-            sample_count: 0,
-            band_acc: [0.0; 16],
+            frame_acc: 0.0,
+            mono_buf: [0.0; SPECTRUM_BLOCK_FRAMES],
+            frame_count: 0,
+            goertzel_coeff: compute_goertzel_coeffs(sr),
         }
     }
 }
@@ -67,33 +93,56 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         let raw = self.inner.next()?;
-        let channels = self.inner.channels().max(1) as usize;
         let ch = self.channel_idx;
-        self.channel_idx = (self.channel_idx + 1) % channels;
+        self.channel_idx += 1;
 
         let out = self.eq.process_sample(raw, ch);
+        self.frame_acc += out;
 
-        // Lightweight energy telemetry for visualizer (zero FFT allocations on audio thread).
-        let bucket = (self.sample_count / 64) % 16;
-        self.band_acc[bucket] += out * out;
-        self.sample_count += 1;
+        if self.channel_idx >= self.channels {
+            self.channel_idx = 0;
+            self.mono_buf[self.frame_count] = self.frame_acc / self.channels as f32;
+            self.frame_acc = 0.0;
+            self.frame_count += 1;
 
-        if self.sample_count >= 1024 {
-            let sr = self.inner.sample_rate() as f32;
-            let mut updated = [0.0_f32; 16];
-            for i in 0..16 {
-                let rms = (self.band_acc[i] / 64.0).sqrt();
-                updated[i] = (rms * 3.0).clamp(0.0, 1.0);
-                self.band_acc[i] = 0.0;
-            }
-            if let Ok(mut guard) = self.shared.try_lock() {
-                self.eq.update(guard.eq_enabled, guard.bands_db, sr);
-                for i in 0..16 {
-                    // Smooth attack/release envelope.
-                    guard.spectrum[i] = guard.spectrum[i] * 0.65 + updated[i] * 0.35;
+            if self.frame_count >= SPECTRUM_BLOCK_FRAMES {
+                let sr = self.inner.sample_rate() as f32;
+                if (sr - self.sample_rate).abs() >= 1.0 {
+                    self.sample_rate = sr;
+                    self.goertzel_coeff = compute_goertzel_coeffs(sr);
                 }
+                self.channels = self.inner.channels().max(1) as usize;
+
+                // Zero-allocation 16-band Goertzel spectrum with Hann window.
+                let mut updated = [0.0_f32; 16];
+                let inv_n = 1.0 / SPECTRUM_BLOCK_FRAMES as f32;
+                for (b, &coeff) in self.goertzel_coeff.iter().enumerate() {
+                    let mut s1 = 0.0_f32;
+                    let mut s2 = 0.0_f32;
+                    for &x in &self.mono_buf {
+                        let s0 = x + coeff * s1 - s2;
+                        s2 = s1;
+                        s1 = s0;
+                    }
+                    let power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0);
+                    let mag = (power.sqrt() * inv_n * 6.5).powf(0.65);
+                    updated[b] = mag.clamp(0.0, 1.0);
+                }
+
+                if let Ok(mut guard) = self.shared.try_lock() {
+                    self.eq.update(guard.eq_enabled, guard.bands_db, sr);
+                    for i in 0..16 {
+                        // Fast attack, smooth release envelope.
+                        let prev = guard.spectrum[i];
+                        guard.spectrum[i] = if updated[i] > prev {
+                            prev * 0.45 + updated[i] * 0.55
+                        } else {
+                            prev * 0.78 + updated[i] * 0.22
+                        };
+                    }
+                }
+                self.frame_count = 0;
             }
-            self.sample_count = 0;
         }
 
         Some(out)
@@ -121,7 +170,14 @@ where
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
-        self.inner.try_seek(pos)
+        let res = self.inner.try_seek(pos);
+        if res.is_ok() {
+            self.eq.reset();
+            self.channel_idx = 0;
+            self.frame_acc = 0.0;
+            self.frame_count = 0;
+        }
+        res
     }
 }
 

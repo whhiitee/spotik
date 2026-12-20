@@ -145,14 +145,26 @@ async fn accept_oauth_code(
     loop {
         let (mut stream, _) = listener.accept().await?;
         let mut buf = [0u8; 4096];
-        let n = stream.read(&mut buf).await?;
+        let Ok(Ok(n)) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stream.read(&mut buf),
+        )
+        .await
+        else {
+            continue;
+        };
         if n == 0 {
             continue;
         }
         let req = String::from_utf8_lossy(&buf[..n]);
         let first_line = req.lines().next().unwrap_or("");
         let path = first_line.split_whitespace().nth(1).unwrap_or("");
-        if !path.starts_with(expected_path) {
+        let path_matches = path == expected_path
+            || path
+                .strip_prefix(expected_path)
+                .map(|rest| rest.starts_with('?'))
+                .unwrap_or(false);
+        if !path_matches {
             let _ = stream
                 .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
                 .await;

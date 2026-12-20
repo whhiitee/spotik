@@ -39,12 +39,13 @@ impl SpotifyApiClient {
         }
     }
 
-    async fn valid_access_token(&self) -> Result<String> {
+    async fn valid_access_token(&self, force_refresh: bool) -> Result<String> {
         let mut guard = self.tokens.lock().await;
-        if guard.is_expired() {
+        if force_refresh || guard.is_expired() {
             if let Some(ref rt) = guard.refresh_token {
                 let refreshed = refresh_tokens(&self.http, &self.client_id, rt).await?;
-                let _ = save_tokens_secure(&refreshed);
+                let to_save = refreshed.clone();
+                let _ = tokio::task::spawn_blocking(move || save_tokens_secure(&to_save)).await;
                 *guard = refreshed;
             } else {
                 bail!("Spotify session expired and no refresh token is available.");
@@ -60,8 +61,12 @@ impl SpotifyApiClient {
             format!("{API_BASE}{path}")
         };
 
-        for attempt in 0..2 {
-            let token = self.valid_access_token().await?;
+        let mut force_refresh = false;
+        let mut refreshed_on_401 = false;
+
+        for attempt in 0..3 {
+            let token = self.valid_access_token(force_refresh).await?;
+            force_refresh = false;
             let mut req = self.http.request(method.clone(), &url).bearer_auth(&token);
             if let Some(ref b) = body {
                 req = req.json(b);
@@ -69,7 +74,13 @@ impl SpotifyApiClient {
             let resp = req.send().await?;
             let status = resp.status();
 
-            if status == StatusCode::TOO_MANY_REQUESTS && attempt == 0 {
+            if status == StatusCode::UNAUTHORIZED && !refreshed_on_401 {
+                refreshed_on_401 = true;
+                force_refresh = true;
+                continue;
+            }
+
+            if status == StatusCode::TOO_MANY_REQUESTS && attempt < 2 {
                 let retry_secs = resp
                     .headers()
                     .get("retry-after")
@@ -116,16 +127,22 @@ impl SpotifyApiClient {
     }
 
     pub async fn get_playlists(&self) -> Result<Vec<PlaylistSummary>> {
-        let v = self
-            .request(Method::GET, "/me/playlists?limit=50", None)
-            .await?;
         let mut out = Vec::new();
-        if let Some(items) = v["items"].as_array() {
+        let mut next_path = Some("/me/playlists?limit=50".to_string());
+        while let Some(path) = next_path {
+            let v = self.request(Method::GET, &path, None).await?;
+            let Some(items) = v["items"].as_array() else {
+                break;
+            };
             for item in items {
                 if let Some(p) = parse_playlist(item) {
                     out.push(p);
                 }
             }
+            if out.len() >= 500 {
+                break;
+            }
+            next_path = v["next"].as_str().map(String::from);
         }
         Ok(out)
     }
@@ -224,7 +241,7 @@ impl SpotifyApiClient {
             .and_then(|y| y.parse().ok());
 
         let mut out = Vec::new();
-        if let Some(items) = v["tracks"]["items"].as_array() {
+        let push_items = |out: &mut Vec<Track>, items: &[Value]| {
             for item in items {
                 let id = item["id"].as_str().unwrap_or_default().to_string();
                 let uri = item["uri"].as_str().unwrap_or_default().to_string();
@@ -249,6 +266,21 @@ impl SpotifyApiClient {
                     codec_info: Some("Spotify".into()),
                 });
             }
+        };
+
+        if let Some(items) = v["tracks"]["items"].as_array() {
+            push_items(&mut out, items);
+        }
+        let mut next_url = v["tracks"]["next"].as_str().map(String::from);
+        while let Some(url) = next_url {
+            if out.len() >= 500 {
+                break;
+            }
+            let page = self.request(Method::GET, &url, None).await?;
+            if let Some(items) = page["items"].as_array() {
+                push_items(&mut out, items);
+            }
+            next_url = page["next"].as_str().map(String::from);
         }
         Ok((cover_url, out))
     }

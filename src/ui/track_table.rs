@@ -12,11 +12,110 @@ pub enum TrackAction {
     StartWaveFrom(Track),
 }
 
+/// Caches filtered & sorted row indices across frames so `show_track_table` performs
+/// zero cloning, zero filtering, and zero sorting on steady-state 60 FPS renders.
+#[derive(Default)]
+pub struct TrackTableCache {
+    source_ptr: usize,
+    source_len: usize,
+    source_gen: u64,
+    filter: String,
+    sort_col: SortColumn,
+    sort_asc: bool,
+    pub indices: Vec<usize>,
+}
+
+impl TrackTableCache {
+    pub fn ensure(
+        &mut self,
+        tracks: &[Track],
+        source_gen: u64,
+        filter: &str,
+        sort_col: SortColumn,
+        sort_asc: bool,
+    ) -> &[usize] {
+        let ptr = tracks.as_ptr() as usize;
+        let len = tracks.len();
+        let trimmed = filter.trim();
+        if self.source_ptr == ptr
+            && self.source_len == len
+            && self.source_gen == source_gen
+            && self.sort_col == sort_col
+            && self.sort_asc == sort_asc
+            && self.filter == trimmed
+        {
+            return &self.indices;
+        }
+
+        self.source_ptr = ptr;
+        self.source_len = len;
+        self.source_gen = source_gen;
+        self.sort_col = sort_col;
+        self.sort_asc = sort_asc;
+        self.filter.clear();
+        self.filter.push_str(trimmed);
+
+        self.indices.clear();
+        if trimmed.is_empty() {
+            self.indices.extend(0..len);
+        } else {
+            let needle = trimmed.to_lowercase();
+            for (i, t) in tracks.iter().enumerate() {
+                if t.title.to_lowercase().contains(&needle)
+                    || t.artist.to_lowercase().contains(&needle)
+                    || t.album.to_lowercase().contains(&needle)
+                {
+                    self.indices.push(i);
+                }
+            }
+        }
+
+        if sort_col != SortColumn::Default {
+            match sort_col {
+                SortColumn::Duration => {
+                    self.indices.sort_by(|&a, &b| {
+                        let ord = tracks[a].duration_ms.cmp(&tracks[b].duration_ms);
+                        if sort_asc { ord } else { ord.reverse() }
+                    });
+                }
+                SortColumn::Title | SortColumn::Artist | SortColumn::Album => {
+                    let mut keyed: Vec<(usize, String)> = self
+                        .indices
+                        .iter()
+                        .map(|&idx| {
+                            let s = match sort_col {
+                                SortColumn::Title => tracks[idx].title.to_lowercase(),
+                                SortColumn::Artist => tracks[idx].artist.to_lowercase(),
+                                SortColumn::Album => tracks[idx].album.to_lowercase(),
+                                _ => String::new(),
+                            };
+                            (idx, s)
+                        })
+                        .collect();
+                    keyed.sort_by(|a, b| {
+                        let ord = a.1.cmp(&b.1);
+                        if sort_asc { ord } else { ord.reverse() }
+                    });
+                    self.indices.clear();
+                    self.indices.extend(keyed.into_iter().map(|(idx, _)| idx));
+                }
+                SortColumn::Default => {}
+            }
+        }
+
+        &self.indices
+    }
+}
+
 /// High-performance virtualized track list (`ScrollArea::show_rows`).
-/// Smoothly handles 10,000+ tracks with zero frame drops.
+/// Smoothly handles 10,000+ tracks with zero per-frame cloning or re-sorting.
+#[allow(clippy::too_many_arguments)]
 pub fn show_track_table(
     ui: &mut Ui,
     tracks: &[Track],
+    source_gen: u64,
+    filter: &str,
+    table_cache: &mut TrackTableCache,
     current_track_key: Option<&str>,
     is_playing: bool,
     accent: Color32,
@@ -27,7 +126,9 @@ pub fn show_track_table(
 ) -> Option<TrackAction> {
     let mut action = None;
 
-    if tracks.is_empty() {
+    let indices = table_cache.ensure(tracks, source_gen, filter, *sort_col, *sort_asc);
+
+    if indices.is_empty() {
         ui.add_space(40.0);
         ui.vertical_centered(|ui| {
             ui.label(
@@ -37,23 +138,6 @@ pub fn show_track_table(
             );
         });
         return None;
-    }
-
-    // Build sorted index list without mutating caller slice.
-    let mut indices: Vec<usize> = (0..tracks.len()).collect();
-    if *sort_col != SortColumn::Default {
-        indices.sort_by(|&a, &b| {
-            let ta = &tracks[a];
-            let tb = &tracks[b];
-            let ord = match sort_col {
-                SortColumn::Title => ta.title.to_lowercase().cmp(&tb.title.to_lowercase()),
-                SortColumn::Artist => ta.artist.to_lowercase().cmp(&tb.artist.to_lowercase()),
-                SortColumn::Album => ta.album.to_lowercase().cmp(&tb.album.to_lowercase()),
-                SortColumn::Duration => ta.duration_ms.cmp(&tb.duration_ms),
-                SortColumn::Default => std::cmp::Ordering::Equal,
-            };
-            if *sort_asc { ord } else { ord.reverse() }
-        });
     }
 
     let total_w = (ui.available_width() - 16.0).max(260.0);
@@ -98,7 +182,7 @@ pub fn show_track_table(
             for visible_row in row_range {
                 let real_idx = indices[visible_row];
                 let track = &tracks[real_idx];
-                let is_current = current_track_key == Some(track.key().as_str());
+                let is_current = track.matches_key(current_track_key);
 
                 let (full_row_rect, resp) = ui.allocate_exact_size(
                     vec2(ui.available_width(), row_height),
@@ -162,15 +246,15 @@ pub fn show_track_table(
                 // Rounded mini artwork thumbnail (zero widget overhead)
                 let art_size = 42.0;
                 let art_rect = Rect::from_center_size(egui::pos2(x + art_size * 0.5, cy), vec2(art_size, art_size));
-                if let Some(cache_key) = track.cover_cache_key() {
-                    if let Some((tex, _)) = artwork.get(&cache_key) {
+                if let Some(cache_key) = track.cover_cache_key_cow() {
+                    if let Some((tex, _)) = artwork.get(cache_key.as_ref()) {
                         egui::Image::from_texture(tex)
                             .corner_radius(egui::CornerRadius::same(6))
                             .paint_at(ui, art_rect);
                     } else {
                         placeholder_art(ui, art_rect, PALETTE.bg_elevated);
-                        if artwork.should_request(&cache_key) {
-                            requested_art.push(cache_key);
+                        if artwork.should_request(cache_key.as_ref()) {
+                            requested_art.push(cache_key.into_owned());
                         }
                     }
                 } else {
@@ -272,15 +356,15 @@ pub fn show_track_table(
                     PALETTE.text_muted,
                 );
 
-                // Row click / double click plays track
+                // Row click plays track (index in the displayed/filtered order)
                 if resp.clicked() && !like_resp.clicked() {
-                    action = Some(TrackAction::PlayAt(real_idx));
+                    action = Some(TrackAction::PlayAt(visible_row));
                 }
 
                 // Right-click context menu
                 resp.context_menu(|ui| {
                     if ui.button("Воспроизвести").clicked() {
-                        action = Some(TrackAction::PlayAt(real_idx));
+                        action = Some(TrackAction::PlayAt(visible_row));
                         ui.close();
                     }
                     if ui.button("Добавить в очередь").clicked() {
@@ -384,4 +468,50 @@ fn draw_clipped_text(
         egui::FontId::proportional(size),
         color,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::TrackSource;
+
+    fn mk(id: &str, title: &str, artist: &str, dur: u64) -> Track {
+        Track {
+            id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            album: "Album".into(),
+            album_id: None,
+            artist_id: None,
+            duration_ms: dur,
+            track_number: None,
+            year: None,
+            cover_url: None,
+            cover_path: None,
+            liked: false,
+            source: TrackSource::Spotify {
+                uri: format!("spotify:track:{id}"),
+                id: id.into(),
+            },
+            codec_info: None,
+        }
+    }
+
+    #[test]
+    fn track_table_cache_filters_and_sorts_accurately() {
+        let tracks = vec![
+            mk("1", "Zebra", "Beta", 200_000),
+            mk("2", "Alpha", "Gamma", 120_000),
+            mk("3", "Middle", "Alpha", 300_000),
+        ];
+        let mut cache = TrackTableCache::default();
+
+        // Sort by Title ascending
+        let idx = cache.ensure(&tracks, 1, "", SortColumn::Title, true);
+        assert_eq!(idx, &[1, 2, 0]);
+
+        // Filter by "alpha" (matches title of #1 and artist of #2) sorted by duration desc
+        let idx = cache.ensure(&tracks, 1, "alpha", SortColumn::Duration, false);
+        assert_eq!(idx, &[2, 1]);
+    }
 }

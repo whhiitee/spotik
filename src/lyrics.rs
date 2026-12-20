@@ -1,6 +1,6 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::Path;
 
 use crate::models::{LyricLine, LyricsData};
 
@@ -71,6 +71,17 @@ fn parse_timestamp(tag: &str) -> Option<u64> {
 #[derive(Debug, Serialize, Deserialize)]
 struct CachedLyrics {
     data: Option<LyricsData>,
+    #[serde(default)]
+    cached_at_unix: i64,
+}
+
+const NEGATIVE_CACHE_TTL_SECS: i64 = 24 * 60 * 60;
+
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn cache_filename(track_key: &str) -> String {
@@ -89,7 +100,7 @@ fn cache_filename(track_key: &str) -> String {
 /// Fetches synced/plain lyrics from lrclib.net with local disk caching.
 pub async fn fetch_lyrics(
     client: &reqwest::Client,
-    lyrics_dir: &PathBuf,
+    lyrics_dir: &Path,
     track_key: &str,
     title: &str,
     artist: &str,
@@ -97,16 +108,26 @@ pub async fn fetch_lyrics(
     duration_ms: u64,
 ) -> Result<Option<LyricsData>> {
     let cache_path = lyrics_dir.join(cache_filename(track_key));
-    if let Ok(raw) = tokio::fs::read_to_string(&cache_path).await {
-        if let Ok(cached) = serde_json::from_str::<CachedLyrics>(&raw) {
+    if let Ok(raw) = tokio::fs::read_to_string(&cache_path).await
+        && let Ok(cached) = serde_json::from_str::<CachedLyrics>(&raw)
+    {
+        if cached.data.is_some() {
             return Ok(cached.data);
+        }
+        // Negative cache entries expire after 24 hours so newly uploaded lyrics are picked up.
+        if cached.cached_at_unix > 0 && now_unix().saturating_sub(cached.cached_at_unix) < NEGATIVE_CACHE_TTL_SECS {
+            return Ok(None);
         }
     }
 
+    let user_agent = format!(
+        "Spotik/{} (https://github.com/whhiitee/spotik)",
+        crate::updater::APP_VERSION
+    );
     let duration_secs = (duration_ms / 1000).max(1);
     let mut req = client
         .get("https://lrclib.net/api/get")
-        .header("User-Agent", "Spotik/0.1.0 (https://github.com/spotik)")
+        .header("User-Agent", &user_agent)
         .query(&[
             ("track_name", title),
             ("artist_name", artist),
@@ -117,24 +138,29 @@ pub async fn fetch_lyrics(
     }
 
     let mut result_data: Option<LyricsData> = None;
+    let mut network_ok = false;
 
     if let Ok(resp) = req.send().await {
-        if resp.status().is_success() {
-            if let Ok(body) = resp.json::<LrcLibResponse>().await {
-                let synced = body
-                    .synced_lyrics
-                    .as_deref()
-                    .map(parse_lrc)
-                    .unwrap_or_default();
-                let plain = body.plain_lyrics.unwrap_or_default();
-                if !synced.is_empty() || !plain.is_empty() {
-                    result_data = Some(LyricsData {
-                        track_key: track_key.to_string(),
-                        synced,
-                        plain,
-                        source: "LRCLIB".to_string(),
-                    });
-                }
+        let status = resp.status();
+        if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
+            network_ok = true;
+        }
+        if status.is_success()
+            && let Ok(body) = resp.json::<LrcLibResponse>().await
+        {
+            let synced = body
+                .synced_lyrics
+                .as_deref()
+                .map(parse_lrc)
+                .unwrap_or_default();
+            let plain = body.plain_lyrics.unwrap_or_default();
+            if !synced.is_empty() || !plain.is_empty() {
+                result_data = Some(LyricsData {
+                    track_key: track_key.to_string(),
+                    synced,
+                    plain,
+                    source: "LRCLIB".to_string(),
+                });
             }
         }
     }
@@ -144,42 +170,48 @@ pub async fn fetch_lyrics(
         let search_q = format!("{artist} {title}");
         if let Ok(resp) = client
             .get("https://lrclib.net/api/search")
-            .header("User-Agent", "Spotik/0.1.0 (https://github.com/spotik)")
+            .header("User-Agent", &user_agent)
             .query(&[("q", search_q.as_str())])
             .send()
             .await
         {
-            if resp.status().is_success() {
-                if let Ok(items) = resp.json::<Vec<LrcLibResponse>>().await {
-                    if let Some(best) = items
-                        .into_iter()
-                        .find(|i| i.synced_lyrics.is_some() || i.plain_lyrics.is_some())
-                    {
-                        let synced = best
-                            .synced_lyrics
-                            .as_deref()
-                            .map(parse_lrc)
-                            .unwrap_or_default();
-                        let plain = best.plain_lyrics.unwrap_or_default();
-                        if !synced.is_empty() || !plain.is_empty() {
-                            result_data = Some(LyricsData {
-                                track_key: track_key.to_string(),
-                                synced,
-                                plain,
-                                source: "LRCLIB (search)".to_string(),
-                            });
-                        }
-                    }
+            let status = resp.status();
+            if status.is_success() || status == reqwest::StatusCode::NOT_FOUND {
+                network_ok = true;
+            }
+            if status.is_success()
+                && let Ok(items) = resp.json::<Vec<LrcLibResponse>>().await
+                && let Some(best) = items
+                    .into_iter()
+                    .find(|i| i.synced_lyrics.is_some() || i.plain_lyrics.is_some())
+            {
+                let synced = best
+                    .synced_lyrics
+                    .as_deref()
+                    .map(parse_lrc)
+                    .unwrap_or_default();
+                let plain = best.plain_lyrics.unwrap_or_default();
+                if !synced.is_empty() || !plain.is_empty() {
+                    result_data = Some(LyricsData {
+                        track_key: track_key.to_string(),
+                        synced,
+                        plain,
+                        source: "LRCLIB (search)".to_string(),
+                    });
                 }
             }
         }
     }
 
-    let cached = CachedLyrics {
-        data: result_data.clone(),
-    };
-    if let Ok(serialized) = serde_json::to_string(&cached) {
-        let _ = tokio::fs::write(&cache_path, serialized).await;
+    // Only write to disk if we got lyrics OR the server definitively responded (never cache transient network failures).
+    if result_data.is_some() || network_ok {
+        let cached = CachedLyrics {
+            data: result_data.clone(),
+            cached_at_unix: now_unix(),
+        };
+        if let Ok(serialized) = serde_json::to_string(&cached) {
+            let _ = tokio::fs::write(&cache_path, serialized).await;
+        }
     }
 
     Ok(result_data)

@@ -56,6 +56,19 @@ impl Track {
         self.source.key()
     }
 
+    pub fn matches_key(&self, key: Option<&str>) -> bool {
+        let Some(k) = key else {
+            return false;
+        };
+        match &self.source {
+            TrackSource::Spotify { uri, .. } => uri == k,
+            TrackSource::Local { path } => k
+                .strip_prefix("local:")
+                .map(|rest| rest == path.to_string_lossy().as_ref())
+                .unwrap_or(false),
+        }
+    }
+
     pub fn cover_cache_key(&self) -> Option<String> {
         if let Some(url) = &self.cover_url {
             Some(url.clone())
@@ -63,6 +76,16 @@ impl Track {
             self.cover_path
                 .as_ref()
                 .map(|p| format!("file:{}", p.to_string_lossy()))
+        }
+    }
+
+    pub fn cover_cache_key_cow(&self) -> Option<std::borrow::Cow<'_, str>> {
+        if let Some(url) = &self.cover_url {
+            Some(std::borrow::Cow::Borrowed(url.as_str()))
+        } else {
+            self.cover_path
+                .as_ref()
+                .map(|p| std::borrow::Cow::Owned(format!("file:{}", p.to_string_lossy())))
         }
     }
 }
@@ -296,6 +319,41 @@ pub fn format_duration_ms(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn track_matches_key_without_false_positives() {
+        let sp = Track {
+            id: "123".into(),
+            title: "T".into(),
+            artist: "A".into(),
+            album: "Al".into(),
+            album_id: None,
+            artist_id: None,
+            duration_ms: 1000,
+            track_number: None,
+            year: None,
+            cover_url: None,
+            cover_path: None,
+            liked: false,
+            source: TrackSource::Spotify {
+                uri: "spotify:track:123".into(),
+                id: "123".into(),
+            },
+            codec_info: None,
+        };
+        assert!(sp.matches_key(Some("spotify:track:123")));
+        assert!(!sp.matches_key(Some("spotify:track:456")));
+        assert!(!sp.matches_key(None));
+
+        let loc = Track {
+            source: TrackSource::Local {
+                path: PathBuf::from("C:\\Music\\song.flac"),
+            },
+            ..sp
+        };
+        assert!(loc.matches_key(Some("local:C:\\Music\\song.flac")));
+        assert!(!loc.matches_key(Some("local:C:\\Music\\other.flac")));
+    }
 
     #[test]
     fn format_duration_handles_seconds_minutes_hours() {

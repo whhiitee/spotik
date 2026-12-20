@@ -39,11 +39,10 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         let mut local_folders = Vec::new();
-        if let Some(user_dirs) = directories::UserDirs::new() {
-            if let Some(audio_dir) = user_dirs.audio_dir() {
+        if let Some(user_dirs) = directories::UserDirs::new()
+            && let Some(audio_dir) = user_dirs.audio_dir() {
                 local_folders.push(audio_dir.to_path_buf());
             }
-        }
         Self {
             spotify_client_id: String::new(),
             spotify_redirect_port: 8888,
@@ -126,8 +125,13 @@ impl AppPaths {
 
     pub fn load_config(&self) -> AppConfig {
         if let Ok(raw) = std::fs::read_to_string(&self.config_file) {
-            if let Ok(cfg) = toml::from_str::<AppConfig>(&raw) {
-                return cfg;
+            match toml::from_str::<AppConfig>(&raw) {
+                Ok(cfg) => return cfg,
+                Err(e) => {
+                    tracing::warn!("Failed to parse config.toml ({e}); backing up to config.toml.bak");
+                    let backup = self.config_file.with_extension("toml.bak");
+                    let _ = std::fs::copy(&self.config_file, &backup);
+                }
             }
         }
         AppConfig::default()
@@ -135,8 +139,7 @@ impl AppPaths {
 
     pub fn save_config(&self, cfg: &AppConfig) -> Result<()> {
         let raw = toml::to_string_pretty(cfg)?;
-        std::fs::write(&self.config_file, raw)?;
-        Ok(())
+        write_atomic(&self.config_file, raw.as_bytes())
     }
 
     pub fn cache_size_bytes(&self) -> u64 {
@@ -176,8 +179,8 @@ impl AppPaths {
             }
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for entry in entries.filter_map(|e| e.ok()) {
-                    if let Ok(meta) = entry.metadata() {
-                        if meta.is_file() {
+                    if let Ok(meta) = entry.metadata()
+                        && meta.is_file() {
                             let len = meta.len();
                             let modified = meta
                                 .modified()
@@ -185,7 +188,6 @@ impl AppPaths {
                             total = total.saturating_add(len);
                             files.push((entry.path(), len, modified));
                         }
-                    }
                 }
             }
         }
@@ -203,6 +205,18 @@ impl AppPaths {
             }
         }
     }
+}
+
+/// Atomically writes bytes to `target` via a temporary sibling file + rename.
+pub fn write_atomic(target: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    let tmp = target.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    if let Err(err) = std::fs::rename(&tmp, target) {
+        // On Windows, rename can fail if target is temporarily locked; fall back to direct write.
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(target, bytes).with_context(|| format!("atomic rename failed: {err}"))?;
+    }
+    Ok(())
 }
 
 /// Stored OAuth token bundle.

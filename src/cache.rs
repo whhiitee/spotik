@@ -1,8 +1,8 @@
 use egui::{Color32, ColorImage, Context, TextureHandle, TextureOptions};
 use image::imageops::FilterType;
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 /// Maximum GPU textures kept alive simultaneously to keep VRAM/RAM minimal.
 const MAX_TEXTURES: usize = 96;
@@ -17,35 +17,21 @@ pub struct DecodedArtwork {
     pub accent: Color32,
 }
 
+#[derive(Default)]
 pub struct ArtworkCache {
-    textures: HashMap<String, (TextureHandle, Color32)>,
-    order: VecDeque<String>,
+    textures: HashMap<String, (TextureHandle, Color32, u64)>,
+    access_tick: u64,
     pending: HashSet<String>,
     failed: HashSet<String>,
 }
 
-impl Default for ArtworkCache {
-    fn default() -> Self {
-        Self {
-            textures: HashMap::new(),
-            order: VecDeque::new(),
-            pending: HashSet::new(),
-            failed: HashSet::new(),
-        }
-    }
-}
 
 impl ArtworkCache {
     pub fn get(&mut self, key: &str) -> Option<(&TextureHandle, Color32)> {
-        if self.textures.contains_key(key) {
-            if let Some(pos) = self.order.iter().position(|k| k == key) {
-                self.order.remove(pos);
-            }
-            self.order.push_back(key.to_string());
-            let (tex, color) = self.textures.get(key)?;
-            return Some((tex, *color));
-        }
-        None
+        let entry = self.textures.get_mut(key)?;
+        self.access_tick = self.access_tick.wrapping_add(1);
+        entry.2 = self.access_tick;
+        Some((&entry.0, entry.1))
     }
 
     pub fn should_request(&mut self, key: &str) -> bool {
@@ -68,29 +54,38 @@ impl ArtworkCache {
         self.pending.remove(&art.key);
         let img = ColorImage::from_rgba_unmultiplied([art.width, art.height], &art.rgba);
         let handle = ctx.load_texture(
-            format!("art:{}", &art.key),
+            format!("art:{}", art.key),
             img,
             TextureOptions::LINEAR,
         );
-        self.textures.insert(art.key.clone(), (handle, art.accent));
-        self.order.push_back(art.key);
+        self.access_tick = self.access_tick.wrapping_add(1);
+        let tick = self.access_tick;
+        self.textures
+            .insert(art.key, (handle, art.accent, tick));
 
-        while self.order.len() > MAX_TEXTURES {
-            if let Some(oldest) = self.order.pop_front() {
-                self.textures.remove(&oldest);
+        while self.textures.len() > MAX_TEXTURES {
+            if let Some(oldest_key) = self
+                .textures
+                .iter()
+                .min_by_key(|(_, (_, _, t))| *t)
+                .map(|(k, _)| k.clone())
+            {
+                self.textures.remove(&oldest_key);
+            } else {
+                break;
             }
         }
     }
 
     pub fn clear(&mut self) {
         self.textures.clear();
-        self.order.clear();
+        self.access_tick = 0;
         self.pending.clear();
         self.failed.clear();
     }
 }
 
-pub fn disk_cache_path(covers_dir: &PathBuf, key: &str) -> PathBuf {
+pub fn disk_cache_path(covers_dir: &Path, key: &str) -> PathBuf {
     let mut hasher = Sha256::new();
     hasher.update(key.as_bytes());
     let digest = hasher.finalize();
@@ -104,7 +99,7 @@ pub fn disk_cache_path(covers_dir: &PathBuf, key: &str) -> PathBuf {
 
 pub async fn load_artwork_async(
     client: &reqwest::Client,
-    covers_dir: &PathBuf,
+    covers_dir: &Path,
     key: &str,
 ) -> Option<DecodedArtwork> {
     let bytes = if let Some(path_str) = key.strip_prefix("file:") {

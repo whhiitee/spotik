@@ -56,17 +56,16 @@ pub struct WaveProfile {
 
 impl WaveProfile {
     pub fn load(path: &Path) -> Self {
-        if let Ok(raw) = std::fs::read_to_string(path) {
-            if let Ok(p) = serde_json::from_str::<WaveProfile>(&raw) {
+        if let Ok(raw) = std::fs::read_to_string(path)
+            && let Ok(p) = serde_json::from_str::<WaveProfile>(&raw) {
                 return p;
             }
-        }
         Self::default()
     }
 
     pub fn save(&self, path: &Path) {
         if let Ok(raw) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, raw);
+            let _ = crate::config::write_atomic(path, raw.as_bytes());
         }
     }
 
@@ -157,12 +156,11 @@ impl WaveProfile {
         if self.recent_keys.contains(&key) {
             score -= 8.0;
         }
-        if let Some(primary) = primary_artist(&track.artist) {
-            if let Some(pos) = self.recent_artists.iter().rposition(|a| a == &primary) {
+        if let Some(primary) = primary_artist(&track.artist)
+            && let Some(pos) = self.recent_artists.iter().rposition(|a| a == &primary) {
                 let recency = self.recent_artists.len() - pos;
                 score -= 2.5 / recency as f32;
             }
-        }
         score
     }
 
@@ -253,18 +251,22 @@ pub async fn fetch_wave_batch(
     if let Some(api_client) = api {
         // 1. Try Last.fm similarity graph when API key is configured.
         if let Some(lfm_key) = lastfm_key.filter(|k| !k.trim().is_empty()) {
-            let lfm_queries =
-                fetch_lastfm_queries(&http, lfm_key.trim(), seed_track.as_ref(), &seed_artists, &liked_tracks)
-                    .await;
+            let lfm_queries = fetch_lastfm_queries(
+                &http,
+                lfm_key.trim(),
+                seed_track.as_ref(),
+                &seed_artists,
+                &liked_tracks,
+            )
+            .await;
             if !lfm_queries.is_empty() {
                 used_lastfm = true;
-                for q in lfm_queries.into_iter().take(6) {
-                    if let Ok(res) = api_client.search(&q).await {
-                        candidates.extend(res.tracks.into_iter().take(4));
-                    }
-                    if candidates.len() >= target_count * 4 {
-                        break;
-                    }
+                let futs = lfm_queries.into_iter().take(6).map(|q| {
+                    let api = api_client.clone();
+                    async move { api.search(&q).await }
+                });
+                for res in futures_util::future::join_all(futs).await.into_iter().flatten() {
+                    candidates.extend(res.tracks.into_iter().take(4));
                 }
             }
         }
@@ -275,17 +277,18 @@ pub async fn fetch_wave_batch(
             for a in seed_artists.iter().take(3) {
                 search_queries.push(a.clone());
             }
-            if let Some(st) = seed_track.as_ref() {
-                if let Some(p) = primary_artist(&st.artist) {
-                    if !search_queries.contains(&p) {
-                        search_queries.insert(0, p);
-                    }
-                }
+            if let Some(st) = seed_track.as_ref()
+                && let Some(p) = primary_artist(&st.artist)
+                && !search_queries.contains(&p)
+            {
+                search_queries.insert(0, p);
             }
-            for q in search_queries.into_iter().take(3) {
-                if let Ok(res) = api_client.search(&q).await {
-                    candidates.extend(res.tracks);
-                }
+            let futs = search_queries.into_iter().take(3).map(|q| {
+                let api = api_client.clone();
+                async move { api.search(&q).await }
+            });
+            for res in futures_util::future::join_all(futs).await.into_iter().flatten() {
+                candidates.extend(res.tracks);
             }
         }
     }
@@ -293,9 +296,9 @@ pub async fn fetch_wave_batch(
     // 3. Include familiar tracks from the user's own library depending on WaveMode.
     match mode {
         WaveMode::Familiar => {
-            candidates.extend(liked_tracks.into_iter());
-            candidates.extend(recent_tracks.into_iter());
-            candidates.extend(local_tracks.into_iter());
+            candidates.extend(liked_tracks);
+            candidates.extend(recent_tracks);
+            candidates.extend(local_tracks);
         }
         WaveMode::Balanced => {
             candidates.extend(liked_tracks.into_iter().take(40));
@@ -304,8 +307,8 @@ pub async fn fetch_wave_batch(
         WaveMode::Discovery => {
             // Only fall back to local/liked if search returned nothing.
             if candidates.is_empty() {
-                candidates.extend(liked_tracks.into_iter());
-                candidates.extend(local_tracks.into_iter());
+                candidates.extend(liked_tracks);
+                candidates.extend(local_tracks);
             }
         }
     }
@@ -327,13 +330,17 @@ pub async fn fetch_wave_batch(
         filtered.push(t);
     }
 
-    // Score with subtle jitter so waves always feel fresh and diverse.
+    // Precompute scores once (avoids O(N log N) string/vec allocations during sort).
     let seed = jitter_seed();
-    filtered.sort_by(|a, b| {
-        let sa = profile.score_track(a, &known_keys, mode) + pseudo_jitter(&a.key(), seed) * 2.2;
-        let sb = profile.score_track(b, &known_keys, mode) + pseudo_jitter(&b.key(), seed) * 2.2;
-        sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
-    });
+    let mut scored: Vec<(f32, Track)> = filtered
+        .into_iter()
+        .map(|t| {
+            let s = profile.score_track(&t, &known_keys, mode) + pseudo_jitter(&t.key(), seed) * 2.2;
+            (s, t)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let filtered: Vec<Track> = scored.into_iter().map(|(_, t)| t).collect();
 
     // Avoid placing the same primary artist back-to-back.
     let mut picked: Vec<Track> = Vec::with_capacity(target_count);
@@ -393,17 +400,17 @@ async fn fetch_lastfm_queries(
         }
     });
 
-    if let Some(t) = anchor_track {
-        if let Some(artist) = primary_artist(&t.artist) {
+    if let Some(t) = anchor_track
+        && let Some(artist) = primary_artist(&t.artist) {
             let url = format!(
                 "{LASTFM_API_BASE}?method=track.getSimilar&artist={}&track={}&api_key={}&format=json&limit=14",
                 enc(&artist),
                 enc(&t.title),
                 enc(api_key)
             );
-            if let Ok(resp) = http.get(&url).send().await {
-                if let Ok(v) = resp.json::<Value>().await {
-                    if let Some(list) = v["similartracks"]["track"].as_array() {
+            if let Ok(resp) = http.get(&url).send().await
+                && let Ok(v) = resp.json::<Value>().await
+                    && let Some(list) = v["similartracks"]["track"].as_array() {
                         for item in list {
                             let name = item["name"].as_str().unwrap_or_default().trim();
                             let art = item["artist"]["name"].as_str().unwrap_or_default().trim();
@@ -415,22 +422,19 @@ async fn fetch_lastfm_queries(
                             }
                         }
                     }
-                }
-            }
         }
-    }
 
     // Supplement with artist.getSimilar for the top seed artist.
-    if out.len() < 6 {
-        if let Some(artist) = seed_artists.first() {
+    if out.len() < 6
+        && let Some(artist) = seed_artists.first() {
             let url = format!(
                 "{LASTFM_API_BASE}?method=artist.getSimilar&artist={}&api_key={}&format=json&limit=10",
                 enc(artist),
                 enc(api_key)
             );
-            if let Ok(resp) = http.get(&url).send().await {
-                if let Ok(v) = resp.json::<Value>().await {
-                    if let Some(list) = v["similarartists"]["artist"].as_array() {
+            if let Ok(resp) = http.get(&url).send().await
+                && let Ok(v) = resp.json::<Value>().await
+                    && let Some(list) = v["similarartists"]["artist"].as_array() {
                         for item in list {
                             let art = item["name"].as_str().unwrap_or_default().trim();
                             if !art.is_empty() && seen.insert(art.to_lowercase()) {
@@ -438,10 +442,7 @@ async fn fetch_lastfm_queries(
                             }
                         }
                     }
-                }
-            }
         }
-    }
 
     // Shuffle slightly using jitter_seed so repeated waves pick fresh tracks.
     let seed = jitter_seed();

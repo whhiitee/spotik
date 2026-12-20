@@ -1,6 +1,6 @@
 [package]
 name = "spotik"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 description = "Minimalist, high-performance native Spotify & local music client for Windows 11"
 license = "MIT"

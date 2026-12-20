@@ -59,7 +59,10 @@ impl Biquad {
     }
 }
 
-/// 10-band stereo peaking equalizer bank.
+/// Maximum supported audio channels (up to 7.1 surround) with zero heap allocations.
+const MAX_EQ_CHANNELS: usize = 8;
+
+/// 10-band multi-channel peaking equalizer bank.
 #[derive(Debug, Clone)]
 pub struct TenBandEq {
     sample_rate: f32,
@@ -67,17 +70,17 @@ pub struct TenBandEq {
     gains_db: [f32; 10],
     enabled: bool,
     /// [band][channel]
-    filters: [[Biquad; 2]; 10],
+    filters: [[Biquad; MAX_EQ_CHANNELS]; 10],
 }
 
 impl TenBandEq {
     pub fn new(sample_rate: f32, channels: usize) -> Self {
         let mut eq = Self {
             sample_rate: sample_rate.max(8000.0),
-            channels: channels.clamp(1, 2),
+            channels: channels.clamp(1, MAX_EQ_CHANNELS),
             gains_db: [0.0; 10],
             enabled: false,
-            filters: [[Biquad::default(); 2]; 10],
+            filters: [[Biquad::default(); MAX_EQ_CHANNELS]; 10],
         };
         eq.recompute();
         eq
@@ -85,13 +88,17 @@ impl TenBandEq {
 
     pub fn update(&mut self, enabled: bool, gains_db: [f32; 10], sample_rate: f32) {
         let sr = sample_rate.max(8000.0);
-        if self.enabled == enabled && self.gains_db == gains_db && (self.sample_rate - sr).abs() < 1.0
-        {
+        let sr_changed = (self.sample_rate - sr).abs() >= 1.0;
+        let toggled = self.enabled != enabled;
+        if !toggled && self.gains_db == gains_db && !sr_changed {
             return;
         }
         self.enabled = enabled;
         self.gains_db = gains_db;
         self.sample_rate = sr;
+        if sr_changed || toggled {
+            self.reset();
+        }
         self.recompute();
     }
 
@@ -100,7 +107,7 @@ impl TenBandEq {
         const Q: f32 = 1.414;
         for (i, &freq) in EQ_BANDS_HZ.iter().enumerate() {
             let gain = self.gains_db[i].clamp(-12.0, 12.0);
-            for ch in 0..2 {
+            for ch in 0..self.channels {
                 self.filters[i][ch].set_peaking(self.sample_rate, freq, Q, gain);
             }
         }
@@ -111,7 +118,7 @@ impl TenBandEq {
         if !self.enabled {
             return sample;
         }
-        let ch = channel.min(1);
+        let ch = channel.min(self.channels - 1);
         let mut y = sample;
         for band in &mut self.filters {
             y = band[ch].process(y);
@@ -120,7 +127,6 @@ impl TenBandEq {
         y.clamp(-1.0, 1.0)
     }
 
-    #[allow(dead_code)]
     pub fn reset(&mut self) {
         for band in &mut self.filters {
             for f in band {
