@@ -13,6 +13,11 @@ use crate::config::StoredTokens;
 const AUTH_ENDPOINT: &str = "https://accounts.spotify.com/authorize";
 const TOKEN_ENDPOINT: &str = "https://accounts.spotify.com/api/token";
 
+/// First-party desktop Client ID trusted by Spotify's `client-token` and `login5` audio servers.
+pub const LIBRESPOT_CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
+pub const LIBRESPOT_REDIRECT_PORT: u16 = 8898;
+pub const LIBRESPOT_REDIRECT_PATH: &str = "/login";
+
 const SCOPES: &str = "\
 user-read-private \
 user-read-email \
@@ -61,12 +66,38 @@ pub async fn login_pkce(
     client_id: &str,
     port: u16,
 ) -> Result<StoredTokens> {
+    let redirect = redirect_uri(port);
+    login_pkce_custom(client, client_id, port, "/callback", &redirect, SCOPES).await
+}
+
+/// Runs OAuth 2.0 PKCE using Spotify's first-party desktop Client ID so `librespot` (`login5`)
+/// accepts the resulting access token and caches reusable session credentials on disk.
+pub async fn login_pkce_librespot(client: &reqwest::Client) -> Result<StoredTokens> {
+    let redirect = format!("http://127.0.0.1:{LIBRESPOT_REDIRECT_PORT}{LIBRESPOT_REDIRECT_PATH}");
+    login_pkce_custom(
+        client,
+        LIBRESPOT_CLIENT_ID,
+        LIBRESPOT_REDIRECT_PORT,
+        LIBRESPOT_REDIRECT_PATH,
+        &redirect,
+        "streaming",
+    )
+    .await
+}
+
+async fn login_pkce_custom(
+    client: &reqwest::Client,
+    client_id: &str,
+    port: u16,
+    expected_path: &str,
+    redirect: &str,
+    scopes: &str,
+) -> Result<StoredTokens> {
     let client_id = client_id.trim();
     if client_id.is_empty() {
         bail!("Spotify Client ID is empty. Add it in Settings → Spotify Account.");
     }
 
-    let redirect = redirect_uri(port);
     let verifier = generate_pkce_verifier();
     let challenge = compute_pkce_challenge(&verifier);
     let state = generate_state();
@@ -80,11 +111,11 @@ pub async fn login_pkce(
         .query_pairs_mut()
         .append_pair("client_id", client_id)
         .append_pair("response_type", "code")
-        .append_pair("redirect_uri", &redirect)
+        .append_pair("redirect_uri", redirect)
         .append_pair("code_challenge_method", "S256")
         .append_pair("code_challenge", &challenge)
         .append_pair("state", &state)
-        .append_pair("scope", SCOPES);
+        .append_pair("scope", scopes);
 
     let url_str = auth_url.to_string();
     if let Err(e) = open::that(&url_str) {
@@ -94,15 +125,19 @@ pub async fn login_pkce(
     // Wait up to 3 minutes for the browser callback.
     let code = tokio::time::timeout(
         std::time::Duration::from_secs(180),
-        accept_oauth_code(listener, &state),
+        accept_oauth_code(listener, expected_path, &state),
     )
     .await
     .context("OAuth login timed out after 3 minutes")??;
 
-    exchange_code(client, client_id, &code, &redirect, &verifier).await
+    exchange_code(client, client_id, &code, redirect, &verifier).await
 }
 
-async fn accept_oauth_code(listener: TcpListener, expected_state: &str) -> Result<String> {
+async fn accept_oauth_code(
+    listener: TcpListener,
+    expected_path: &str,
+    expected_state: &str,
+) -> Result<String> {
     loop {
         let (mut stream, _) = listener.accept().await?;
         let mut buf = [0u8; 4096];
@@ -113,7 +148,7 @@ async fn accept_oauth_code(listener: TcpListener, expected_state: &str) -> Resul
         let req = String::from_utf8_lossy(&buf[..n]);
         let first_line = req.lines().next().unwrap_or("");
         let path = first_line.split_whitespace().nth(1).unwrap_or("");
-        if !path.starts_with("/callback") {
+        if !path.starts_with(expected_path) {
             let _ = stream
                 .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
                 .await;

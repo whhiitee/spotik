@@ -23,9 +23,11 @@ use crate::models::{
 };
 use crate::smtc::{MediaKeyCommand, SmtcBridge};
 use crate::spotify::api::{RemotePlaybackState, SpotifyApiClient};
-use crate::spotify::auth::{login_pkce, redirect_uri};
+use crate::spotify::auth::{login_pkce, login_pkce_librespot, redirect_uri};
 #[cfg(feature = "librespot")]
-use crate::spotify::librespot_engine::{EmbeddedSpotifyPlayer, LibrespotEvent};
+use crate::spotify::librespot_engine::{
+    EmbeddedSpotifyPlayer, LibrespotEvent, has_cached_credentials,
+};
 use crate::theme::{
     PALETTE, PLAYER_BAR_HEIGHT, SIDEBAR_WIDTH, SIDEBAR_WIDTH_COMPACT, apply_theme, blend,
     install_windows_fonts, with_alpha,
@@ -474,17 +476,20 @@ impl SpotikApp {
         if self.embedded_spotify.is_some() || self.embedded_connecting {
             return;
         }
-        let Some(api) = self.spotify_api.clone() else {
+        let cache_dir = self.paths.librespot_cache_dir.clone();
+        if !has_cached_credentials(&cache_dir) {
+            self.embedded_last_error = Some(
+                "Нажми «Авторизовать аудио-плеер (1 раз)», чтобы Spotik мог играть музыку без официального приложения."
+                    .to_string(),
+            );
             return;
-        };
+        }
         self.embedded_connecting = true;
+        self.embedded_last_error = None;
         let quality = self.config.audio_quality;
         let volume = self.config.volume;
         let muted = self.config.muted;
-        let client_id = self.config.spotify_client_id.clone();
         let proxy_url = effective_proxy_url(&self.config.proxy_url);
-        let cache_dir = self.paths.librespot_cache_dir.clone();
-        self.embedded_last_error = None;
         let tx = self.event_tx.clone();
         let (ls_tx, mut ls_rx) = mpsc::unbounded_channel();
 
@@ -496,10 +501,57 @@ impl SpotikApp {
         });
 
         self.rt.spawn(async move {
-            match api.current_access_token().await {
-                Ok(token) => {
+            match EmbeddedSpotifyPlayer::connect(
+                None, quality, volume, muted, proxy_url, cache_dir, ls_tx,
+            )
+            .await
+            {
+                Ok(player) => {
+                    let _ = tx.send(AppEvent::LibrespotReady(player));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::LibrespotFailed(e.to_string()));
+                }
+            }
+        });
+    }
+
+    #[cfg(feature = "librespot")]
+    fn authorize_embedded_spotify(&mut self) {
+        if self.embedded_connecting {
+            return;
+        }
+        self.embedded_connecting = true;
+        self.embedded_last_error = None;
+        self.show_toast("Открываю браузер для разовой авторизации аудио-плеера…", false);
+
+        let http = self.http.clone();
+        let quality = self.config.audio_quality;
+        let volume = self.config.volume;
+        let muted = self.config.muted;
+        let proxy_url = effective_proxy_url(&self.config.proxy_url);
+        let cache_dir = self.paths.librespot_cache_dir.clone();
+        let tx = self.event_tx.clone();
+        let (ls_tx, mut ls_rx) = mpsc::unbounded_channel();
+
+        let fwd_tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            while let Some(ev) = ls_rx.recv().await {
+                let _ = fwd_tx.send(AppEvent::LibrespotEvent(ev));
+            }
+        });
+
+        self.rt.spawn(async move {
+            match login_pkce_librespot(&http).await {
+                Ok(tokens) => {
                     match EmbeddedSpotifyPlayer::connect(
-                        client_id, token, quality, volume, muted, proxy_url, cache_dir, ls_tx,
+                        Some(tokens.access_token),
+                        quality,
+                        volume,
+                        muted,
+                        proxy_url,
+                        cache_dir,
+                        ls_tx,
                     )
                     .await
                     {
@@ -2356,6 +2408,24 @@ impl SpotikApp {
                     );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.embedded_connecting,
+                                egui::Button::new(
+                                    RichText::new("Авторизовать аудио-плеер (1 раз)")
+                                        .color(Color32::BLACK)
+                                        .strong(),
+                                )
+                                .fill(self.accent),
+                            )
+                            .clicked()
+                        {
+                            if let Some(p) = self.embedded_spotify.take() {
+                                p.shutdown();
+                            }
+                            self.embedded_active = false;
+                            self.authorize_embedded_spotify();
+                        }
                         if ui
                             .add_enabled(
                                 self.spotify_api.is_some() && !self.embedded_connecting,

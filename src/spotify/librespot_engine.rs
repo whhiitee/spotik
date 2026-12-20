@@ -47,12 +47,16 @@ pub struct EmbeddedSpotifyPlayer {
 }
 
 #[cfg(feature = "librespot")]
+pub fn has_cached_credentials(cache_dir: &std::path::Path) -> bool {
+    cache_dir.join("creds").join("credentials.json").is_file()
+}
+
+#[cfg(feature = "librespot")]
 impl EmbeddedSpotifyPlayer {
-    /// Connects to Spotify's streaming servers, caches credentials on disk, and registers
-    /// **"Spotik"** as a Spotify Connect device via `Spirc` (visible in official Spotify app).
+    /// Connects to Spotify's streaming servers using cached credentials or a `KEYMASTER_CLIENT_ID`
+    /// access token, and registers **"Spotik"** as a Spotify Connect device via `Spirc`.
     pub async fn connect(
-        client_id: String,
-        access_token: String,
+        access_token: Option<String>,
         quality: AudioQuality,
         volume: f32,
         muted: bool,
@@ -76,15 +80,12 @@ impl EmbeddedSpotifyPlayer {
         .map_err(|e| anyhow::anyhow!("Ошибка кэша librespot: {e}"))?;
 
         let mut session_config = SessionConfig {
+            // Keep default KEYMASTER_CLIENT_ID — Spotify's `client-token` and `login5` servers
+            // reject custom Developer Dashboard Client IDs with 400 Bad Request.
             // Port 443 works reliably through HTTP CONNECT proxies (many block port 4070).
             ap_port: Some(443),
             ..Default::default()
         };
-        // Must match the Client ID that minted the OAuth access token, otherwise login5
-        // rejects the token with `INVALID_CREDENTIALS`.
-        if !client_id.trim().is_empty() {
-            session_config.client_id = client_id.trim().to_string();
-        }
         let mut proxy_relay = None;
         if let Some(proxy_str) = proxy_url.filter(|s| !s.trim().is_empty()) {
             let trimmed = proxy_str.trim();
@@ -100,9 +101,13 @@ impl EmbeddedSpotifyPlayer {
         }
 
         let session = Session::new(session_config, Some(cache.clone()));
-        let credentials = cache
-            .credentials()
-            .unwrap_or_else(|| Credentials::with_access_token(access_token));
+        let credentials = match (cache.credentials(), access_token) {
+            (Some(c), _) => c,
+            (None, Some(token)) => Credentials::with_access_token(token),
+            (None, None) => {
+                anyhow::bail!("Требуется разовая авторизация аудио-плеера в Настройках.");
+            }
+        };
 
         let bitrate = match quality {
             AudioQuality::Low => Bitrate::Bitrate96,
