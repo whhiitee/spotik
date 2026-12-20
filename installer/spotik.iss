@@ -1,6 +1,6 @@
 ﻿#define MyAppName "Spotik"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.12.0"
+  #define MyAppVersion "0.13.0"
 #endif
 #define MyAppPublisher "whhiitee"
 #define MyAppURL "https://github.com/whhiitee/spotik"

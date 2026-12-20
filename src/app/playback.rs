@@ -6,6 +6,7 @@ impl SpotikApp {
             return;
         }
         self.wave_active = false;
+        self.current_track_is_organic = true;
         self.queue = list;
         self.queue_index = Some(start_index);
         self.play_current_queue_item();
@@ -13,6 +14,7 @@ impl SpotikApp {
 
     pub(super) fn start_wave(&mut self, seed_track: Option<Track>, switch_view: bool) {
         self.wave_active = true;
+        self.current_track_is_organic = false;
         self.wave_seed_track = seed_track;
         if switch_view {
             self.view = AppView::Wave;
@@ -25,6 +27,17 @@ impl SpotikApp {
             return;
         }
         self.config.wave_mode = mode;
+        self.config_dirty = true;
+        if self.wave_active {
+            self.request_more_wave_tracks(true);
+        }
+    }
+
+    pub(super) fn set_wave_context(&mut self, ctx: WaveContext) {
+        if self.config.wave_context == ctx {
+            return;
+        }
+        self.config.wave_context = ctx;
         self.config_dirty = true;
         if self.wave_active {
             self.request_more_wave_tracks(true);
@@ -44,11 +57,25 @@ impl SpotikApp {
             return;
         };
         let key = track.key();
-        self.wave_profile.record_dislike(&track);
+        let meta = self.wave_meta.get(&key).cloned();
+        self.wave_profile.record_dislike_with_features(
+            &track,
+            meta.as_ref().and_then(|m| m.features.as_ref()),
+            meta.as_ref().map(|m| m.bucket),
+            meta.as_ref().map(|m| &m.bandit_x),
+        );
         self.save_wave_profile();
         self.queue.retain(|t| t.key() != key);
-        self.show_toast(format!("Не будем предлагать «{}»", track.title), false);
+        self.show_toast(
+            format!("Не будем предлагать «{}» — перестраиваю волну", track.title),
+            false,
+        );
         if let Some(idx) = self.queue_index {
+            // Immediately drop stale unplayed tail beyond 1 upcoming track so new session aversion takes effect.
+            if self.wave_active && self.queue.len() > idx + 2 {
+                self.queue.truncate(idx + 2);
+                self.request_more_wave_tracks(false);
+            }
             if idx < self.queue.len() {
                 self.play_current_queue_item();
             } else if self.wave_active {
@@ -72,6 +99,7 @@ impl SpotikApp {
             if k.is_empty() { None } else { Some(k) }
         });
         let mode = self.config.wave_mode;
+        let context = self.config.wave_context;
         let seed_track = self.wave_seed_track.clone();
         let liked_tracks = self.liked_tracks.clone();
         let recent_tracks = self.recent_tracks.clone();
@@ -82,6 +110,8 @@ impl SpotikApp {
         } else {
             self.queue.iter().map(|t| t.key()).collect()
         };
+        let feature_cache_path = self.paths.wave_features_cache_file.clone();
+        let covers_dir = self.paths.covers_dir.clone();
         let tx = self.event_tx.clone();
 
         self.rt.spawn(async move {
@@ -90,13 +120,16 @@ impl SpotikApp {
                 http,
                 lastfm_key,
                 mode,
+                context,
                 seed_track,
                 liked_tracks,
                 recent_tracks,
                 local_tracks,
                 profile,
                 exclude_keys,
-                8,
+                feature_cache_path,
+                covers_dir,
+                10,
             )
             .await;
             let _ = tx.send(AppEvent::WaveBatchLoaded {
@@ -120,14 +153,16 @@ impl SpotikApp {
         self.config.recent_track_keys.truncate(30);
         self.config_dirty = true;
 
-        // Pre-fetch next batch when My Wave nears the end of the queue.
+        // Pre-fetch next batch when My Wave nears the end of the queue (<= 4 remaining).
         if self.wave_active
             && let Some(idx) = self.queue_index
-                && self.queue.len().saturating_sub(idx + 1) <= 3 {
-                    self.request_more_wave_tracks(false);
-                }
+            && self.queue.len().saturating_sub(idx + 1) <= 4
+        {
+            self.request_more_wave_tracks(false);
+        }
 
         self.position_ms = 0;
+        self.track_accumulated_listen_ms = 0;
         self.last_position_sync = Instant::now();
         self.lyrics = None;
         self.lyrics_track_key = None;
@@ -357,15 +392,31 @@ impl SpotikApp {
         let Some(idx) = self.queue_index else {
             return;
         };
-        // Learn from how long the current track was played.
+        // Yambda-5B continuous completion-ratio feedback (including >100% loops/rewinds) + bandit update.
         if let Some(cur) = self.queue.get(idx).cloned() {
-            let dur = cur.duration_ms.max(1);
-            if self.position_ms * 100 / dur >= 75 {
-                self.wave_profile.record_finish(&cur);
-            } else {
-                self.wave_profile.record_skip(&cur, self.position_ms);
-            }
+            let dur = cur.duration_ms.max(1) as f32;
+            let listened = self.track_accumulated_listen_ms.max(self.position_ms) as f32;
+            let played_ratio = listened / dur;
+            let key = cur.key();
+            let meta = self.wave_meta.get(&key).cloned();
+            self.wave_profile.record_listen_outcome(
+                &cur,
+                meta.as_ref().and_then(|m| m.features.as_ref()),
+                played_ratio,
+                self.current_track_is_organic,
+                meta.as_ref().map(|m| m.bucket),
+                meta.as_ref().map(|m| &m.bandit_x),
+            );
             self.save_wave_profile();
+
+            // Rapid consecutive skips in My Wave immediately pivot the unplayed queue tail.
+            if self.wave_active
+                && self.wave_profile.consecutive_skips >= 2
+                && self.queue.len() > idx + 2
+            {
+                self.queue.truncate(idx + 2);
+                self.request_more_wave_tracks(false);
+            }
         }
         let next_idx = if self.config.repeat == RepeatMode::One {
             idx
@@ -494,6 +545,7 @@ impl SpotikApp {
 
     pub(super) fn toggle_like(&mut self, track: Track) {
         let key = track.key();
+        let meta = self.wave_meta.get(&key).cloned();
         match &track.source {
             TrackSource::Local { .. } => {
                 let now_liked = if self.local_liked_keys.contains(&key) {
@@ -503,6 +555,14 @@ impl SpotikApp {
                     self.local_liked_keys.insert(key.clone());
                     true
                 };
+                self.wave_profile.record_like_with_features(
+                    &track,
+                    meta.as_ref().and_then(|m| m.features.as_ref()),
+                    now_liked,
+                    meta.as_ref().map(|m| m.bucket),
+                    meta.as_ref().map(|m| &m.bandit_x),
+                );
+                self.save_wave_profile();
                 for t in self.local_tracks.iter_mut() {
                     if t.key() == key {
                         t.liked = now_liked;
@@ -518,7 +578,13 @@ impl SpotikApp {
             }
             TrackSource::Spotify { id, .. } => {
                 let new_liked = !track.liked;
-                self.wave_profile.record_like(&track, new_liked);
+                self.wave_profile.record_like_with_features(
+                    &track,
+                    meta.as_ref().and_then(|m| m.features.as_ref()),
+                    new_liked,
+                    meta.as_ref().map(|m| m.bucket),
+                    meta.as_ref().map(|m| &m.bandit_x),
+                );
                 self.save_wave_profile();
                 let id_owned = id.clone();
                 for list in [
@@ -698,6 +764,8 @@ impl SpotikApp {
             if self.is_playing {
                 let elapsed = self.last_position_sync.elapsed().as_millis() as u64;
                 self.position_ms = self.position_ms.saturating_add(elapsed);
+                self.track_accumulated_listen_ms =
+                    self.track_accumulated_listen_ms.saturating_add(elapsed);
                 self.last_position_sync = Instant::now();
                 if let Some(dur) = self.current_track().map(|t| t.duration_ms).filter(|&d| d > 0)
                     && self.soloist_track_started_at.elapsed() >= Duration::from_secs(2)
@@ -714,6 +782,8 @@ impl SpotikApp {
             if self.is_playing {
                 let elapsed = self.last_position_sync.elapsed().as_millis() as u64;
                 self.position_ms = self.position_ms.saturating_add(elapsed);
+                self.track_accumulated_listen_ms =
+                    self.track_accumulated_listen_ms.saturating_add(elapsed);
                 self.last_position_sync = Instant::now();
             }
             return;
@@ -723,6 +793,8 @@ impl SpotikApp {
             if self.is_playing {
                 let elapsed = self.last_position_sync.elapsed().as_millis() as u64;
                 self.position_ms = self.position_ms.saturating_add(elapsed);
+                self.track_accumulated_listen_ms =
+                    self.track_accumulated_listen_ms.saturating_add(elapsed);
                 self.last_position_sync = Instant::now();
             }
             if self.last_remote_poll.elapsed() >= Duration::from_secs(3) {
@@ -737,11 +809,16 @@ impl SpotikApp {
                 }
             }
         } else if self.is_playing {
+            let elapsed = self.last_position_sync.elapsed().as_millis() as u64;
+            self.track_accumulated_listen_ms =
+                self.track_accumulated_listen_ms.saturating_add(elapsed);
+            self.last_position_sync = Instant::now();
             self.position_ms = self.local_audio.position().as_millis() as u64;
             if self.local_audio.is_finished() {
                 self.next_track();
             }
         } else {
+            self.last_position_sync = Instant::now();
             self.local_audio.decay_spectrum();
         }
     }

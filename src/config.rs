@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 use crate::models::{AudioQuality, EqSettings, RepeatMode};
-use crate::wave::WaveMode;
+use crate::wave::{WaveContext, WaveMode};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,6 +34,7 @@ pub struct AppConfig {
     pub local_liked_keys: Vec<String>,
     pub recent_track_keys: Vec<String>,
     pub wave_mode: WaveMode,
+    pub wave_context: WaveContext,
 }
 
 impl Default for AppConfig {
@@ -67,6 +68,7 @@ impl Default for AppConfig {
             local_liked_keys: Vec::new(),
             recent_track_keys: Vec::new(),
             wave_mode: WaveMode::Balanced,
+            wave_context: WaveContext::default(),
         }
     }
 }
@@ -85,6 +87,7 @@ pub struct AppPaths {
     pub soloist_cache_dir: PathBuf,
     pub local_index_file: PathBuf,
     pub wave_profile_file: PathBuf,
+    pub wave_features_cache_file: PathBuf,
 }
 
 impl AppPaths {
@@ -101,6 +104,7 @@ impl AppPaths {
         let config_file = config_dir.join("config.toml");
         let local_index_file = cache_dir.join("local_library.json");
         let wave_profile_file = config_dir.join("wave_profile.json");
+        let wave_features_cache_file = cache_dir.join("wave_features_cache.json");
 
         std::fs::create_dir_all(&config_dir)?;
         std::fs::create_dir_all(&covers_dir)?;
@@ -120,6 +124,7 @@ impl AppPaths {
             soloist_cache_dir,
             local_index_file,
             wave_profile_file,
+            wave_features_cache_file,
         })
     }
 

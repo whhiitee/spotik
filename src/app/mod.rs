@@ -9,7 +9,7 @@ use egui::{
     Align, Color32, CornerRadius, Key, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, pos2,
     vec2,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -46,11 +46,17 @@ use crate::theme::{
 };
 use crate::ui::icons::{Icon, draw_brand_badge, draw_icon, icon_button, placeholder_art};
 use crate::ui::track_table::{TrackAction, TrackTableCache, show_track_table};
+use crate::ui::wave_shader::{
+    WaveUniforms, color32_to_rgb, init_wave_gpu, paint_wave_gpu, synthesize_musical_spectrum,
+};
 use crate::updater::{
     APP_VERSION, UpdateInfo, UpdateProgress, build_http_client, check_for_update,
     download_update, effective_proxy_url, launch_installer,
 };
-use crate::wave::{WaveBatch, WaveMode, WaveProfile, fetch_wave_batch};
+use crate::wave::{
+    TimeOfDay, WaveActivity, WaveBatch, WaveContext, WaveGenre, WaveLanguage, WaveMode, WaveMood,
+    WaveProfile, WaveTrackMeta, fetch_wave_batch,
+};
 
 enum AppEvent {
     SpotifyConnected {
@@ -190,12 +196,19 @@ pub struct SpotikApp {
     liked_filter: String,
     local_liked_keys: HashSet<String>,
 
-    // My Wave ("Моя волна")
+    // My Wave ("Моя волна" v2 — ARGUS/Sona/Yambda hybrid + GPU visualization)
     wave_active: bool,
     wave_loading: bool,
     wave_profile: WaveProfile,
     wave_seed_track: Option<Track>,
     wave_source_label: String,
+    wave_meta: HashMap<String, WaveTrackMeta>,
+    wave_gpu_ready: bool,
+    wave_play_smooth: f32,
+    wave_energy_smooth: f32,
+    wave_bass_smooth: f32,
+    track_accumulated_listen_ms: u64,
+    current_track_is_organic: bool,
     lastfm_api_key_input: String,
 
     // Search & Command Palette
@@ -259,6 +272,11 @@ impl SpotikApp {
         install_windows_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, accent);
 
+        let wave_gpu_ready = cc
+            .wgpu_render_state
+            .as_ref()
+            .map(init_wave_gpu)
+            .unwrap_or(false);
         let wave_profile = WaveProfile::load(&paths.wave_profile_file);
         let mut app = Self {
             rt,
@@ -316,6 +334,13 @@ impl SpotikApp {
             wave_profile,
             wave_seed_track: None,
             wave_source_label: String::new(),
+            wave_meta: HashMap::new(),
+            wave_gpu_ready,
+            wave_play_smooth: 0.0,
+            wave_energy_smooth: 0.0,
+            wave_bass_smooth: 0.0,
+            track_accumulated_listen_ms: 0,
+            current_track_is_organic: true,
             lastfm_api_key_input: load_lastfm_key_secure().unwrap_or_default(),
             search_input: String::new(),
             search_results: SearchResults::default(),

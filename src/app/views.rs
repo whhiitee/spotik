@@ -197,19 +197,81 @@ impl SpotikApp {
     pub(super) fn draw_wave_view(&mut self, ui: &mut Ui, requested_art: &mut Vec<String>) {
         let accent = self.accent;
         let t = ui.ctx().input(|i| i.time) as f32;
-        if self.wave_active && self.is_playing {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        let active_playing = self.wave_active && self.is_playing;
+
+        // Smooth 60 FPS GPU animation while playing on Wave screen; gentle 25 FPS breathing when idle.
+        if active_playing {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        } else {
+            ui.ctx().request_repaint_after(Duration::from_millis(40));
         }
+
+        // Compute real or procedural 16-band spectrum for the GPU shader.
+        let current_track_opt = self.current_track().cloned();
+        let current_meta = current_track_opt
+            .as_ref()
+            .and_then(|tr| self.wave_meta.get(&tr.key()))
+            .cloned();
+        let spectrum: [f32; 16] = if !self.soloist_active && !self.using_remote_spotify {
+            if self.is_playing {
+                self.local_audio.spectrum()
+            } else {
+                [0.0; 16]
+            }
+        } else {
+            let seed_hash = current_track_opt
+                .as_ref()
+                .map(|tr| {
+                    tr.id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |acc, b| {
+                        (acc ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
+                    })
+                })
+                .unwrap_or(42);
+            let bpm_hint = current_meta
+                .as_ref()
+                .and_then(|m| m.features.as_ref())
+                .and_then(|f| f.tempo);
+            synthesize_musical_spectrum(
+                self.position_ms,
+                seed_hash,
+                active_playing,
+                self.config.volume,
+                bpm_hint,
+            )
+        };
+
+        let raw_bass = (spectrum[0] + spectrum[1] + spectrum[2] + spectrum[3]) * 0.25;
+        let raw_energy = spectrum.iter().sum::<f32>() / 16.0;
+        let target_play = if active_playing { 1.0 } else { 0.0 };
+        self.wave_play_smooth += (target_play - self.wave_play_smooth) * 0.12;
+        self.wave_bass_smooth += (raw_bass - self.wave_bass_smooth) * 0.25;
+        self.wave_energy_smooth += (raw_energy - self.wave_energy_smooth) * 0.20;
+
+        let tod = TimeOfDay::current();
 
         // Top mode selector header
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.label(
-                    RichText::new("Моя волна")
-                        .size(26.0)
-                        .strong()
-                        .color(PALETTE.text_primary),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Моя волна")
+                            .size(26.0)
+                            .strong()
+                            .color(PALETTE.text_primary),
+                    );
+                    egui::Frame::NONE
+                        .fill(PALETTE.bg_surface)
+                        .stroke(Stroke::new(1.0, PALETTE.border_subtle))
+                        .corner_radius(10.0)
+                        .inner_margin(Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("{} · AI", tod.label_ru()))
+                                    .size(11.0)
+                                    .color(accent),
+                            );
+                        });
+                });
                 let subtitle = if !self.wave_source_label.is_empty() && self.wave_active {
                     format!(
                         "{}  ·  {}",
@@ -219,7 +281,7 @@ impl SpotikApp {
                 } else {
                     self.config.wave_mode.description_ru().to_string()
                 };
-                ui.label(RichText::new(subtitle).size(13.0).color(PALETTE.text_secondary));
+                ui.label(RichText::new(subtitle).size(12.5).color(PALETTE.text_secondary));
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -256,6 +318,78 @@ impl SpotikApp {
             });
         });
 
+        // Context knobs bar: Mood, Activity, Genre, Language
+        ui.add_space(6.0);
+        let mut ctx_val = self.config.wave_context;
+        let mut ctx_changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+
+            egui::ComboBox::from_id_salt("wave_mood_cb")
+                .width(122.0)
+                .selected_text(format!("Настроение: {}", ctx_val.mood.label_ru()))
+                .show_ui(ui, |ui| {
+                    for m in WaveMood::all() {
+                        if ui
+                            .selectable_value(&mut ctx_val.mood, m, m.label_ru())
+                            .changed()
+                        {
+                            ctx_changed = true;
+                        }
+                    }
+                });
+
+            egui::ComboBox::from_id_salt("wave_activity_cb")
+                .width(126.0)
+                .selected_text(format!("Занятие: {}", ctx_val.activity.label_ru()))
+                .show_ui(ui, |ui| {
+                    for a in WaveActivity::all() {
+                        if ui
+                            .selectable_value(&mut ctx_val.activity, a, a.label_ru())
+                            .changed()
+                        {
+                            ctx_changed = true;
+                        }
+                    }
+                });
+
+            egui::ComboBox::from_id_salt("wave_genre_cb")
+                .width(118.0)
+                .selected_text(format!("Жанр: {}", ctx_val.genre.label_ru()))
+                .show_ui(ui, |ui| {
+                    for g in WaveGenre::all() {
+                        if ui
+                            .selectable_value(&mut ctx_val.genre, g, g.label_ru())
+                            .changed()
+                        {
+                            ctx_changed = true;
+                        }
+                    }
+                });
+
+            egui::ComboBox::from_id_salt("wave_lang_cb")
+                .width(116.0)
+                .selected_text(format!("Язык: {}", ctx_val.language.label_ru()))
+                .show_ui(ui, |ui| {
+                    for l in WaveLanguage::all() {
+                        if ui
+                            .selectable_value(&mut ctx_val.language, l, l.label_ru())
+                            .changed()
+                        {
+                            ctx_changed = true;
+                        }
+                    }
+                });
+
+            if ctx_val.has_filters() && ui.small_button("Сбросить фильтры").clicked() {
+                ctx_val = WaveContext::default();
+                ctx_changed = true;
+            }
+        });
+        if ctx_changed {
+            self.set_wave_context(ctx_val);
+        }
+
         // Optional seed badge
         if let Some(seed) = self.wave_seed_track.clone() {
             ui.add_space(6.0);
@@ -283,86 +417,83 @@ impl SpotikApp {
             });
         }
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
-        // Animated Yandex-Music-inspired orb stage
-        let stage_h = 270.0;
+        // GPU-accelerated audio-reactive Wave stage (wgpu WGSL shader with 2D fallback)
+        let stage_h = 276.0;
         let stage_w = ui.available_width();
         let (stage_rect, _) = ui.allocate_exact_size(vec2(stage_w, stage_h), Sense::hover());
-        ui.painter().rect_filled(
-            stage_rect,
-            16.0,
-            blend(PALETTE.bg_surface, accent, 0.08),
-        );
-        ui.painter().rect_stroke(
-            stage_rect,
-            16.0,
-            Stroke::new(1.0, with_alpha(accent, 45)),
-            egui::StrokeKind::Inside,
-        );
+        let orb_center = pos2(stage_rect.center().x, stage_rect.top() + 108.0);
+        let orb_y_norm = (orb_center.y - stage_rect.top()) / stage_h.max(1.0);
 
-        let orb_center = pos2(stage_rect.center().x, stage_rect.top() + 112.0);
-        let pulse = if self.wave_active && self.is_playing {
-            (t * 2.2).sin() * 6.0
-        } else {
-            0.0
-        };
-
-        // Ambient concentric animated wave rings
-        for ring in 0..4 {
-            let rf = ring as f32;
-            let phase = t * 1.4 - rf * 0.7;
-            let base_r = 66.0 + rf * 24.0 + if self.wave_active && self.is_playing {
-                (phase.sin() * 0.5 + 0.5) * 10.0
-            } else {
-                0.0
+        if self.wave_gpu_ready {
+            let uniforms = WaveUniforms {
+                time: t,
+                energy: self.wave_energy_smooth,
+                bass: self.wave_bass_smooth,
+                play_amount: self.wave_play_smooth,
+                rect_size: [stage_rect.width(), stage_rect.height()],
+                corner_radius: 16.0,
+                is_srgb_target: 0.0, // Filled in `prepare()` from swapchain format
+                accent_rgb: color32_to_rgb(accent),
+                mood_mix: if self.config.wave_context.mood == WaveMood::Any {
+                    0.25
+                } else {
+                    0.85
+                },
+                mood_rgb: self.config.wave_context.mood.visual_tint(),
+                drift: self.wave_profile.dynamic_short_weight(),
+                bg_rgb: color32_to_rgb(PALETTE.bg_surface),
+                orb_y_norm,
+                spectrum,
             };
-            let alpha = (48.0 - rf * 10.0).max(8.0) as u8;
-            ui.painter()
-                .circle_filled(orb_center, base_r, with_alpha(accent, alpha / 2));
-            ui.painter().circle_stroke(
-                orb_center,
-                base_r,
-                Stroke::new(1.4, with_alpha(accent, alpha)),
+            paint_wave_gpu(ui, stage_rect, uniforms);
+        } else {
+            ui.painter().rect_filled(
+                stage_rect,
+                16.0,
+                blend(PALETTE.bg_surface, accent, 0.08),
             );
+            ui.painter().rect_stroke(
+                stage_rect,
+                16.0,
+                Stroke::new(1.0, with_alpha(accent, 45)),
+                egui::StrokeKind::Inside,
+            );
+            for ring in 0..4 {
+                let rf = ring as f32;
+                let base_r = 66.0 + rf * 24.0 + self.wave_bass_smooth * 14.0;
+                let alpha = (48.0 - rf * 10.0).max(8.0) as u8;
+                ui.painter().circle_stroke(
+                    orb_center,
+                    base_r,
+                    Stroke::new(1.4, with_alpha(accent, alpha)),
+                );
+            }
         }
 
-        // Floating smooth audio wave line behind the orb
-        let wave_pts: Vec<egui::Pos2> = (-28..=28)
-            .map(|i| {
-                let u = i as f32 / 28.0;
-                let env = (1.0 - u * u).powf(1.2).max(0.0);
-                let amp = if self.wave_active && self.is_playing {
-                    20.0 + (t * 3.1 + u * 5.0).sin() * 8.0
-                } else {
-                    10.0
-                };
-                let y = orb_center.y + (u * 7.0 + t * if self.wave_active && self.is_playing { 2.6 } else { 0.0 }).sin() * amp * env;
-                pos2(orb_center.x + u * (stage_w * 0.42).min(300.0), y)
-            })
-            .collect();
-        ui.painter().add(egui::Shape::line(
-            wave_pts,
-            Stroke::new(2.0, with_alpha(accent, 95)),
-        ));
-
         // Center orb with album cover when playing in wave mode
-        let orb_r = 54.0 + pulse * 0.35;
+        let orb_r = 52.0 + self.wave_bass_smooth * 6.5;
         let orb_rect = Rect::from_center_size(orb_center, vec2(orb_r * 2.0, orb_r * 2.0));
         let mut drew_cover = false;
         if self.wave_active
-            && let Some(track) = self.current_track().cloned()
-                && let Some(key) = track.cover_cache_key() {
-                    if let Some((tex, _)) = self.artwork.get(&key) {
-                        egui::Image::from_texture(tex)
-                            .corner_radius(CornerRadius::same(orb_r.round() as u8))
-                            .paint_at(ui, orb_rect);
-                        ui.painter().circle_stroke(orb_center, orb_r, Stroke::new(2.5, accent));
-                        drew_cover = true;
-                    } else if self.artwork.should_request(&key) {
-                        requested_art.push(key);
-                    }
-                }
+            && let Some(ref track) = current_track_opt
+            && let Some(key) = track.cover_cache_key()
+        {
+            if let Some((tex, _)) = self.artwork.get(&key) {
+                egui::Image::from_texture(tex)
+                    .corner_radius(CornerRadius::same(orb_r.round() as u8))
+                    .paint_at(ui, orb_rect);
+                ui.painter().circle_stroke(
+                    orb_center,
+                    orb_r,
+                    Stroke::new(2.2, with_alpha(accent, 220)),
+                );
+                drew_cover = true;
+            } else if self.artwork.should_request(&key) {
+                requested_art.push(key);
+            }
+        }
         if !drew_cover {
             ui.painter().circle_filled(orb_center, orb_r, accent);
             draw_icon(
@@ -373,31 +504,39 @@ impl SpotikApp {
             );
         }
 
-        // Now playing text & controls inside stage
-        let info_y = stage_rect.top() + 190.0;
+        // Now playing text, recommendation explanation & controls inside stage
+        let info_y = stage_rect.top() + 184.0;
         if self.wave_active {
-            if let Some(track) = self.current_track().cloned() {
+            if let Some(track) = current_track_opt {
                 ui.painter().text(
                     pos2(stage_rect.center().x, info_y),
                     egui::Align2::CENTER_CENTER,
                     &track.title,
-                    egui::FontId::new(19.0, egui::FontFamily::Name("Semibold".into())),
+                    egui::FontId::new(18.5, egui::FontFamily::Name("Semibold".into())),
                     PALETTE.text_primary,
                 );
+                let artist_line = if let Some(ref meta) = current_meta {
+                    format!("{}  ·  {}", track.artist, meta.reason_ru)
+                } else {
+                    track.artist.clone()
+                };
                 ui.painter().text(
-                    pos2(stage_rect.center().x, info_y + 22.0),
+                    pos2(stage_rect.center().x, info_y + 21.0),
                     egui::Align2::CENTER_CENTER,
-                    &track.artist,
-                    egui::FontId::proportional(13.5),
+                    artist_line,
+                    egui::FontId::proportional(13.0),
                     PALETTE.text_secondary,
                 );
 
                 let btn_y = stage_rect.bottom() - 28.0;
                 // Dislike
-                let dis_rect = Rect::from_center_size(pos2(stage_rect.center().x - 84.0, btn_y), vec2(38.0, 38.0));
+                let dis_rect = Rect::from_center_size(
+                    pos2(stage_rect.center().x - 84.0, btn_y),
+                    vec2(38.0, 38.0),
+                );
                 let dis_resp = ui
                     .interact(dis_rect, ui.scope_id().with("wave_dislike"), Sense::click())
-                    .on_hover_text("Не нравится — пропустить и не предлагать");
+                    .on_hover_text("Не нравится — пропустить и перестроить волну");
                 if dis_resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
@@ -405,9 +544,9 @@ impl SpotikApp {
                     dis_rect.center(),
                     18.0,
                     if dis_resp.hovered() {
-                        with_alpha(PALETTE.danger, 55)
+                        with_alpha(PALETTE.danger, 65)
                     } else {
-                        PALETTE.bg_elevated
+                        with_alpha(PALETTE.bg_elevated, 220)
                     },
                 );
                 draw_icon(
@@ -425,7 +564,10 @@ impl SpotikApp {
                 }
 
                 // Play / Pause
-                let pp_rect = Rect::from_center_size(pos2(stage_rect.center().x - 24.0, btn_y), vec2(44.0, 44.0));
+                let pp_rect = Rect::from_center_size(
+                    pos2(stage_rect.center().x - 24.0, btn_y),
+                    vec2(44.0, 44.0),
+                );
                 let pp_resp = ui.interact(pp_rect, ui.scope_id().with("wave_pp"), Sense::click());
                 if pp_resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -454,7 +596,10 @@ impl SpotikApp {
                 }
 
                 // Next
-                let nx_rect = Rect::from_center_size(pos2(stage_rect.center().x + 34.0, btn_y), vec2(38.0, 38.0));
+                let nx_rect = Rect::from_center_size(
+                    pos2(stage_rect.center().x + 34.0, btn_y),
+                    vec2(38.0, 38.0),
+                );
                 let nx_resp = ui
                     .interact(nx_rect, ui.scope_id().with("wave_next"), Sense::click())
                     .on_hover_text("Следующий трек");
@@ -467,7 +612,7 @@ impl SpotikApp {
                     if nx_resp.hovered() {
                         PALETTE.bg_hover
                     } else {
-                        PALETTE.bg_elevated
+                        with_alpha(PALETTE.bg_elevated, 220)
                     },
                 );
                 draw_icon(ui, nx_rect.shrink(9.5), Icon::Next, PALETTE.text_primary);
@@ -476,7 +621,10 @@ impl SpotikApp {
                 }
 
                 // Like
-                let lk_rect = Rect::from_center_size(pos2(stage_rect.center().x + 84.0, btn_y), vec2(38.0, 38.0));
+                let lk_rect = Rect::from_center_size(
+                    pos2(stage_rect.center().x + 84.0, btn_y),
+                    vec2(38.0, 38.0),
+                );
                 let lk_resp = ui
                     .interact(lk_rect, ui.scope_id().with("wave_like"), Sense::click())
                     .on_hover_text("Нравится — чаще предлагать похожее");
@@ -487,9 +635,9 @@ impl SpotikApp {
                     lk_rect.center(),
                     18.0,
                     if lk_resp.hovered() {
-                        with_alpha(accent, 45)
+                        with_alpha(accent, 55)
                     } else {
-                        PALETTE.bg_elevated
+                        with_alpha(PALETTE.bg_elevated, 220)
                     },
                 );
                 draw_icon(
@@ -511,7 +659,7 @@ impl SpotikApp {
                 ui.painter().text(
                     pos2(stage_rect.center().x, info_y + 20.0),
                     egui::Align2::CENTER_CENTER,
-                    "Подбираю треки под твой вкус…",
+                    "Подбираю треки под твой вкус и настроение…",
                     egui::FontId::proportional(15.0),
                     PALETTE.text_secondary,
                 );
@@ -520,13 +668,13 @@ impl SpotikApp {
             ui.painter().text(
                 pos2(stage_rect.center().x, info_y),
                 egui::Align2::CENTER_CENTER,
-                "Бесконечный поток под твой вкус",
+                "Бесконечный поток под твой вкус и настроение",
                 egui::FontId::new(16.5, egui::FontFamily::Name("Semibold".into())),
                 PALETTE.text_primary,
             );
             let start_rect = Rect::from_center_size(
                 pos2(stage_rect.center().x, stage_rect.bottom() - 32.0),
-                vec2(220.0, 40.0),
+                vec2(228.0, 40.0),
             );
             let start_resp = ui.interact(
                 start_rect,
@@ -562,21 +710,26 @@ impl SpotikApp {
             }
         }
 
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
-        // Taste learning stats & reset bar
+        // Taste learning stats & AI engine telemetry bar
         ui.horizontal(|ui| {
+            let clusters = self.wave_profile.long_centroids.len();
+            let temp = self.wave_profile.adaptive_temperature(self.config.wave_mode);
             let stats = format!(
-                "Обучение:  ❤ {}   ·   Дослушано: {}   ·   Скипов: {}   ·   Дизлайков: {}",
+                "❤ {}  ·  Дослушано: {}  ·  Скипов: {}  ·  Кластеров: {}  ·  LinUCB: {}  ·  T={:.2}",
                 self.wave_profile.total_likes,
                 self.wave_profile.total_finishes,
                 self.wave_profile.total_skips,
-                self.wave_profile.total_dislikes
+                clusters,
+                self.wave_profile.linucb.updates,
+                temp,
             );
-            ui.label(RichText::new(stats).size(12.5).color(PALETTE.text_muted));
+            ui.label(RichText::new(stats).size(12.0).color(PALETTE.text_muted));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Сбросить вкус").clicked() {
                     self.wave_profile.reset();
+                    self.wave_meta.clear();
                     self.save_wave_profile();
                     self.show_toast("Профиль вкуса «Моей волны» сброшен.", false);
                 }
@@ -586,9 +739,9 @@ impl SpotikApp {
             });
         });
 
-        // Upcoming tracks in wave
+        // Upcoming tracks in wave with personalized explanation tags
         if self.wave_active && !self.queue.is_empty() {
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             ui.label(
                 RichText::new("ДАЛЕЕ В ВОЛНЕ")
                     .size(11.0)
@@ -597,19 +750,22 @@ impl SpotikApp {
             );
             ui.add_space(4.0);
             let start = self.queue_index.map(|i| i + 1).unwrap_or(0);
-            let upcoming: Vec<(usize, Track)> = self
+            let upcoming: Vec<(usize, Track, Option<String>)> = self
                 .queue
                 .iter()
                 .enumerate()
                 .skip(start)
-                .take(8)
-                .map(|(i, t)| (i, t.clone()))
+                .take(10)
+                .map(|(i, tr)| {
+                    let reason = self.wave_meta.get(&tr.key()).map(|m| m.reason_ru.clone());
+                    (i, tr.clone(), reason)
+                })
                 .collect();
             egui::ScrollArea::vertical()
                 .id_salt("wave_upcoming")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    for (q_idx, tr) in upcoming {
+                    for (q_idx, tr, reason) in upcoming {
                         let (row, resp) = ui.allocate_exact_size(
                             vec2((ui.available_width() - 8.0).max(200.0), 46.0),
                             Sense::click(),
@@ -618,7 +774,10 @@ impl SpotikApp {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             ui.painter().rect_filled(row, 8.0, PALETTE.bg_hover);
                         }
-                        let art = Rect::from_center_size(pos2(row.left() + 26.0, row.center().y), vec2(36.0, 36.0));
+                        let art = Rect::from_center_size(
+                            pos2(row.left() + 26.0, row.center().y),
+                            vec2(36.0, 36.0),
+                        );
                         if let Some(key) = tr.cover_cache_key() {
                             if let Some((tex, _)) = self.artwork.get(&key) {
                                 egui::Image::from_texture(tex)
@@ -640,11 +799,16 @@ impl SpotikApp {
                             egui::FontId::proportional(13.5),
                             PALETTE.text_primary,
                         );
+                        let sub = if let Some(ref r) = reason {
+                            format!("{}  ·  {}", tr.artist, r)
+                        } else {
+                            tr.artist.clone()
+                        };
                         ui.painter().text(
                             pos2(art.right() + 12.0, row.center().y + 9.0),
                             egui::Align2::LEFT_CENTER,
-                            &tr.artist,
-                            egui::FontId::proportional(12.0),
+                            sub,
+                            egui::FontId::proportional(11.8),
                             PALETTE.text_secondary,
                         );
                         ui.painter().text(

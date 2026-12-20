@@ -618,14 +618,17 @@ impl SpotikApp {
                     }
                     if batch.tracks.is_empty() {
                         self.show_toast(
-                            "Не удалось подобрать треки для волны. Попробуй войти в Spotify или сменить режим.",
+                            "Не удалось подобрать треки для волны. Попробуй войти в Spotify или сменить фильтры.",
                             true,
                         );
                     } else if replace_and_play {
+                        self.wave_meta = batch.meta_by_key;
                         self.queue = batch.tracks;
                         self.queue_index = Some(0);
+                        self.current_track_is_organic = false;
                         self.play_current_queue_item();
                     } else {
+                        self.wave_meta.extend(batch.meta_by_key);
                         self.queue.extend(batch.tracks);
                     }
                 }
