@@ -229,6 +229,13 @@ impl SpotifyApiClient {
         Ok(out)
     }
 
+    pub async fn get_track(&self, track_id: &str) -> Result<Option<Track>> {
+        let v = self
+            .request(Method::GET, &format!("/tracks/{track_id}"), None)
+            .await?;
+        Ok(parse_track(&v))
+    }
+
     pub async fn get_album_tracks(&self, album_id: &str) -> Result<(Option<String>, Vec<Track>)> {
         let v = self
             .request(Method::GET, &format!("/albums/{album_id}"), None)

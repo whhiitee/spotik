@@ -10,6 +10,13 @@ use crate::wave::profile::{
 };
 
 #[derive(Debug, Clone)]
+pub struct LikedAnchor {
+    pub title: String,
+    pub artist: String,
+    pub embedding: Embedding,
+}
+
+#[derive(Debug, Clone)]
 pub struct ScoredCandidate {
     pub track: Track,
     pub embedding: Embedding,
@@ -21,12 +28,13 @@ pub struct ScoredCandidate {
     pub primary_artist: Option<String>,
 }
 
-/// Scores every candidate with the Dual-Horizon + Shared LinUCB + Bucket Thompson Sampling +
-/// LogQ Popularity Debiasing + Context Anchor pipeline.
+/// Scores every candidate with Liked-Library Nearest-Neighbor Similarity + Dual-Horizon +
+/// Shared LinUCB + Bucket Thompson Sampling + LogQ Popularity Debiasing + Context Anchor.
 #[allow(clippy::too_many_arguments)]
 pub fn score_candidates(
     candidates: Vec<Track>,
     features_map: &HashMap<String, TrackFeatures>,
+    liked_anchors: &[LikedAnchor],
     profile: &WaveProfile,
     known_track_keys: &HashSet<String>,
     known_artists: &HashSet<String>,
@@ -93,6 +101,35 @@ pub fn score_candidates(
             .map(|anchor| dot64(anchor, &emb))
             .unwrap_or(0.0);
 
+        // Direct Nearest-Neighbor similarity against the user's liked tracks!
+        // Finds top-3 closest liked tracks so recommendations stay tightly anchored to liked taste.
+        let mut best_liked_sims: [f32; 3] = [-1.0; 3];
+        let mut closest_liked: Option<&LikedAnchor> = None;
+        for anchor in liked_anchors {
+            // Avoid trivial self-match when explaining a liked track itself.
+            if is_known_track && anchor.title == track.title && anchor.artist == track.artist {
+                continue;
+            }
+            let s = dot64(&anchor.embedding, &emb);
+            if s > best_liked_sims[0] {
+                best_liked_sims[2] = best_liked_sims[1];
+                best_liked_sims[1] = best_liked_sims[0];
+                best_liked_sims[0] = s;
+                closest_liked = Some(anchor);
+            } else if s > best_liked_sims[1] {
+                best_liked_sims[2] = best_liked_sims[1];
+                best_liked_sims[1] = s;
+            } else if s > best_liked_sims[2] {
+                best_liked_sims[2] = s;
+            }
+        }
+        let valid_liked_sims: Vec<f32> = best_liked_sims.into_iter().filter(|&s| s > -0.5).collect();
+        let liked_nn_sim = if valid_liked_sims.is_empty() {
+            sim_long
+        } else {
+            valid_liked_sims.iter().sum::<f32>() / valid_liked_sims.len() as f32
+        };
+
         // Artist & track affinity normalized to roughly [-1, 1]
         let mut art_aff = 0.0_f32;
         for a in split_artists(&track.artist) {
@@ -105,8 +142,9 @@ pub fn score_candidates(
         let pop = feats.as_ref().and_then(|f| f.popularity_hint).unwrap_or(0.5);
         let logq_debias = -(pop + 0.1).ln().clamp(-2.3, 0.2) * 0.25;
 
+        let effective_long = sim_long.max(liked_nn_sim);
         let bandit_x: [f32; BANDIT_DIM] = [
-            sim_long * (1.0 - w_short),
+            effective_long * (1.0 - w_short),
             sim_short * w_short,
             sim_neg,
             sim_ctx,
@@ -128,20 +166,27 @@ pub fn score_candidates(
         let bucket_jitter = pseudo_jitter(&key, seed ^ 0x517c_c1b7_2722_0a95);
         let ts_bonus = profile.bucket_bandit.sample_bonus(bucket, bucket_jitter) * 0.85;
         let mode_bias = match (mode, bucket) {
-            (WaveMode::Familiar, NoveltyBucket::Familiar) => 1.8,
-            (WaveMode::Familiar, NoveltyBucket::KnownArtistNew) => 0.7,
-            (WaveMode::Familiar, NoveltyBucket::SimilarArtist) => -0.4,
-            (WaveMode::Familiar, NoveltyBucket::WildcardDiscovery) => -1.0,
+            (WaveMode::Familiar, NoveltyBucket::Familiar) => 1.7,
+            (WaveMode::Familiar, NoveltyBucket::KnownArtistNew) => 0.9,
+            (WaveMode::Familiar, NoveltyBucket::SimilarArtist) => 0.1,
+            (WaveMode::Familiar, NoveltyBucket::WildcardDiscovery) => -0.8,
 
-            (WaveMode::Balanced, NoveltyBucket::Familiar) => 0.55,
-            (WaveMode::Balanced, NoveltyBucket::KnownArtistNew) => 0.85,
-            (WaveMode::Balanced, NoveltyBucket::SimilarArtist) => 0.90,
-            (WaveMode::Balanced, NoveltyBucket::WildcardDiscovery) => 0.55,
+            (WaveMode::Balanced, NoveltyBucket::Familiar) => 0.35,
+            (WaveMode::Balanced, NoveltyBucket::KnownArtistNew) => 1.05,
+            (WaveMode::Balanced, NoveltyBucket::SimilarArtist) => 1.25,
+            (WaveMode::Balanced, NoveltyBucket::WildcardDiscovery) => 0.65,
 
-            (WaveMode::Discovery, NoveltyBucket::Familiar) => -2.8,
-            (WaveMode::Discovery, NoveltyBucket::KnownArtistNew) => 0.6,
-            (WaveMode::Discovery, NoveltyBucket::SimilarArtist) => 1.5,
-            (WaveMode::Discovery, NoveltyBucket::WildcardDiscovery) => 1.4,
+            (WaveMode::Discovery, NoveltyBucket::Familiar) => -3.2,
+            (WaveMode::Discovery, NoveltyBucket::KnownArtistNew) => 0.7,
+            (WaveMode::Discovery, NoveltyBucket::SimilarArtist) => 1.8,
+            (WaveMode::Discovery, NoveltyBucket::WildcardDiscovery) => 1.5,
+        };
+
+        // Strong direct pull toward the user's liked tracks so recommendations truly resemble liked songs.
+        let liked_pull = if !liked_anchors.is_empty() {
+            liked_nn_sim * 2.8
+        } else {
+            0.0
         };
 
         // Explicit language & genre constraints (ARGUS context logit mask).
@@ -163,15 +208,24 @@ pub fn score_candidates(
 
         // Subtle stochasticity scaled by ARGUS adaptive temperature.
         let temp = profile.adaptive_temperature(mode);
-        let noise = (pseudo_jitter(&key, seed) - 0.5) * temp * 1.4;
+        let noise = (pseudo_jitter(&key, seed) - 0.5) * temp * 1.1;
 
-        let total_score =
-            mean_q + ucb_bonus + ts_bonus + mode_bias + lang_bonus + genre_bonus - cooldown_pen + noise;
+        let total_score = mean_q
+            + ucb_bonus
+            + ts_bonus
+            + mode_bias
+            + liked_pull
+            + lang_bonus
+            + genre_bonus
+            - cooldown_pen
+            + noise;
 
         let reason_ru = explain_recommendation(
             bucket,
             sim_ctx,
             sim_short,
+            best_liked_sims[0],
+            closest_liked.map(|a| a.title.as_str()),
             context,
             tod,
             feats.as_ref().and_then(|f| f.tempo),
@@ -378,14 +432,23 @@ pub fn diversify_and_order(
     ordered
 }
 
+#[allow(clippy::too_many_arguments)]
 fn explain_recommendation(
     bucket: NoveltyBucket,
     sim_ctx: f32,
     sim_short: f32,
+    best_liked_sim: f32,
+    closest_liked_title: Option<&str>,
     context: WaveContext,
     tod: TimeOfDay,
     bpm: Option<f32>,
 ) -> String {
+    if bucket != NoveltyBucket::Familiar
+        && best_liked_sim >= 0.30
+        && let Some(liked_title) = closest_liked_title
+    {
+        return format!("Похоже на «{liked_title}»");
+    }
     if context.mood != crate::wave::embedding::WaveMood::Any && sim_ctx > 0.25 {
         return format!("Настроение: {}", context.mood.label_ru());
     }

@@ -15,7 +15,7 @@ mod tests {
         TrackFeatures, compute_track_embedding, detect_language_tag, dot64, split_artists,
     };
     use super::profile::{BANDIT_DIM, LinUcbRanker, NoveltyBucket, yambda_completion_reward};
-    use super::rerank::{diversify_and_order, score_candidates};
+    use super::rerank::{LikedAnchor, diversify_and_order, score_candidates};
     use super::*;
     use crate::models::{Track, TrackSource};
     use std::collections::{HashMap, HashSet};
@@ -142,6 +142,7 @@ mod tests {
         let scored = score_candidates(
             candidates,
             &HashMap::new(),
+            &[],
             &profile,
             &HashSet::new(),
             &HashSet::new(),
@@ -160,5 +161,61 @@ mod tests {
         }
         // Verify bucket labels exist
         assert!(!NoveltyBucket::WildcardDiscovery.label_ru().is_empty());
+    }
+
+    #[test]
+    fn liked_anchors_boost_similar_tracks_and_explain_match() {
+        let profile = WaveProfile::default();
+        let liked = sample_track("lk1", "Midnight City", "M83", true);
+        let f_synth = TrackFeatures {
+            tempo: Some(105.0),
+            energy: Some(0.75),
+            valence: Some(0.55),
+            danceability: Some(0.62),
+            acousticness: Some(0.08),
+            tags: vec!["synthpop".into(), "indie".into(), "electronic".into()],
+            ..Default::default()
+        };
+        let f_metal = TrackFeatures {
+            tempo: Some(175.0),
+            energy: Some(0.98),
+            valence: Some(0.10),
+            danceability: Some(0.25),
+            acousticness: Some(0.01),
+            tags: vec!["death metal".into(), "heavy".into()],
+            ..Default::default()
+        };
+
+        let liked_anchor = LikedAnchor {
+            title: liked.title.clone(),
+            artist: liked.artist.clone(),
+            embedding: compute_track_embedding(&liked, Some(&f_synth)),
+        };
+
+        let cand_similar = sample_track("c1", "A Real Hero", "College", false);
+        let cand_unrelated = sample_track("c2", "Brutal Breakdown", "GoreBand", false);
+
+        let mut feats = HashMap::new();
+        feats.insert(cand_similar.key(), f_synth);
+        feats.insert(cand_unrelated.key(), f_metal);
+
+        let scored = score_candidates(
+            vec![cand_unrelated, cand_similar],
+            &feats,
+            &[liked_anchor],
+            &profile,
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            WaveMode::Discovery,
+            WaveContext::default(),
+            TimeOfDay::Night,
+        );
+        assert_eq!(scored[0].track.title, "A Real Hero");
+        assert!(
+            scored[0].reason_ru.contains("Midnight City"),
+            "expected explanation referencing liked track, got: {}",
+            scored[0].reason_ru
+        );
     }
 }
