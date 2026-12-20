@@ -13,7 +13,8 @@ use crate::audio::LocalAudioEngine;
 use crate::audio::local::{load_local_index, save_local_index, scan_folders};
 use crate::cache::{ArtworkCache, DecodedArtwork, load_artwork_async};
 use crate::config::{
-    AppConfig, AppPaths, delete_tokens_secure, load_tokens_secure, save_tokens_secure,
+    AppConfig, AppPaths, delete_tokens_secure, load_soloist_key_secure, load_tokens_secure,
+    save_soloist_key_secure, save_tokens_secure,
 };
 use crate::lyrics::fetch_lyrics;
 use crate::models::{
@@ -23,7 +24,10 @@ use crate::models::{
 };
 use crate::smtc::{MediaKeyCommand, SmtcBridge};
 use crate::spotify::api::{RemotePlaybackState, SpotifyApiClient};
-use crate::spotify::auth::{login_pkce, login_pkce_librespot, redirect_uri};
+use crate::spotify::auth::{login_pkce, redirect_uri};
+use crate::spotify::soloist::{SoloistEngine, SoloistEvent};
+#[cfg(feature = "librespot")]
+use crate::spotify::auth::login_pkce_librespot;
 #[cfg(feature = "librespot")]
 use crate::spotify::librespot_engine::{
     EmbeddedSpotifyPlayer, LibrespotEvent, has_cached_credentials,
@@ -75,6 +79,9 @@ enum AppEvent {
     },
     UpdateProgress(UpdateProgress),
     UpdateDownloaded(Result<PathBuf, String>),
+    SoloistReady(SoloistEngine),
+    SoloistEvent(SoloistEvent),
+    SoloistFailed(String),
     #[cfg(feature = "librespot")]
     LibrespotReady(EmbeddedSpotifyPlayer),
     #[cfg(feature = "librespot")]
@@ -107,6 +114,11 @@ pub struct SpotikApp {
 
     // Audio & OS integration
     local_audio: LocalAudioEngine,
+    soloist: Option<SoloistEngine>,
+    soloist_starting: bool,
+    soloist_active: bool,
+    soloist_api_key_input: String,
+    soloist_last_error: Option<String>,
     #[cfg(feature = "librespot")]
     embedded_spotify: Option<EmbeddedSpotifyPlayer>,
     #[cfg(feature = "librespot")]
@@ -202,6 +214,11 @@ impl SpotikApp {
             event_tx,
             event_rx,
             local_audio,
+            soloist: None,
+            soloist_starting: false,
+            soloist_active: false,
+            soloist_api_key_input: load_soloist_key_secure().unwrap_or_default(),
+            soloist_last_error: None,
             #[cfg(feature = "librespot")]
             embedded_spotify: None,
             #[cfg(feature = "librespot")]
@@ -272,6 +289,14 @@ impl SpotikApp {
         // Auto-scan local library in background if empty and folders exist.
         if app.local_tracks.is_empty() && !app.config.local_folders.is_empty() {
             app.start_local_scan();
+        }
+
+        // Auto-start official Spotify Soloist engine if binary + API key are ready.
+        if !app.soloist_api_key_input.trim().is_empty()
+            && SoloistEngine::find_binary(&app.config.soloist_path, &app.paths.soloist_data_dir)
+                .is_some()
+        {
+            app.start_soloist();
         }
 
         // Check GitHub Releases for updates in the background.
@@ -395,6 +420,68 @@ impl SpotikApp {
             is_error,
             expires_at: Instant::now() + Duration::from_secs(if is_error { 5 } else { 3 }),
         });
+    }
+
+    fn start_soloist(&mut self) {
+        if self.soloist.is_some() || self.soloist_starting {
+            return;
+        }
+        let key = self.soloist_api_key_input.trim().to_string();
+        if key.is_empty() {
+            self.soloist_last_error =
+                Some("Введи Soloist API Key (из Spotify Developer Dashboard).".to_string());
+            return;
+        }
+        let _ = save_soloist_key_secure(&key);
+
+        let Some(binary) =
+            SoloistEngine::find_binary(&self.config.soloist_path, &self.paths.soloist_data_dir)
+        else {
+            self.soloist_last_error = Some(format!(
+                "Не найден soloist.exe. Скачай его в Spotify Developer Dashboard и укажи путь (или положи в {}).",
+                self.paths.soloist_data_dir.display()
+            ));
+            return;
+        };
+
+        self.soloist_starting = true;
+        self.soloist_last_error = None;
+        let device_name = self.config.soloist_device_name.clone();
+        let data_dir = self.paths.soloist_data_dir.clone();
+        let cache_dir = self.paths.soloist_cache_dir.clone();
+        let proxy_url = effective_proxy_url(&self.config.proxy_url);
+        let tx = self.event_tx.clone();
+        let (s_tx, mut s_rx) = mpsc::unbounded_channel();
+
+        let fwd_tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            while let Some(ev) = s_rx.recv().await {
+                let _ = fwd_tx.send(AppEvent::SoloistEvent(ev));
+            }
+        });
+
+        self.rt.spawn(async move {
+            match SoloistEngine::start(
+                binary, key, device_name, data_dir, cache_dir, proxy_url, s_tx,
+            )
+            .await
+            {
+                Ok(engine) => {
+                    let _ = tx.send(AppEvent::SoloistReady(engine));
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::SoloistFailed(e.to_string()));
+                }
+            }
+        });
+    }
+
+    fn stop_soloist(&mut self) {
+        if let Some(mut s) = self.soloist.take() {
+            s.stop();
+        }
+        self.soloist_starting = false;
+        self.soloist_active = false;
     }
 
     fn connect_with_tokens(&mut self, tokens: crate::config::StoredTokens) {
@@ -730,6 +817,10 @@ impl SpotikApp {
         match &track.source {
             TrackSource::Local { path } => {
                 self.using_remote_spotify = false;
+                if let Some(s) = &self.soloist {
+                    s.pause();
+                }
+                self.soloist_active = false;
                 #[cfg(feature = "librespot")]
                 {
                     if let Some(p) = &self.embedded_spotify {
@@ -748,6 +839,19 @@ impl SpotikApp {
             }
             TrackSource::Spotify { uri, .. } => {
                 self.local_audio.stop();
+
+                // Primary engine: official Spotify Soloist (24-bit/44.1 kHz Lossless, no AudioKey errors).
+                if !self.using_remote_spotify {
+                    if let Some(s) = &self.soloist {
+                        s.play_uri(uri);
+                        self.soloist_active = true;
+                        self.is_playing = true;
+                        self.smtc.set_metadata(Some(&track));
+                        self.smtc.set_playback(true, Some(Duration::ZERO));
+                        self.fetch_lyrics_for(&track);
+                        return;
+                    }
+                }
 
                 // Prefer direct embedded librespot playback when not explicitly controlling a remote device.
                 #[cfg(feature = "librespot")]
@@ -850,6 +954,22 @@ impl SpotikApp {
                 self.play_track_list(self.local_tracks.clone(), 0);
             } else if !self.liked_tracks.is_empty() {
                 self.play_track_list(self.liked_tracks.clone(), 0);
+            }
+            return;
+        }
+
+        if self.soloist_active {
+            if let Some(s) = &self.soloist {
+                if self.is_playing {
+                    s.pause();
+                    self.is_playing = false;
+                } else {
+                    s.resume();
+                    self.is_playing = true;
+                }
+                self.last_position_sync = Instant::now();
+                self.smtc
+                    .set_playback(self.is_playing, Some(Duration::from_millis(self.position_ms)));
             }
             return;
         }
@@ -986,6 +1106,10 @@ impl SpotikApp {
                     let _ = api.seek(clamped).await;
                 });
             }
+        } else if self.soloist_active {
+            if let Some(s) = &self.soloist {
+                s.seek(clamped);
+            }
         } else {
             #[cfg(feature = "librespot")]
             if self.embedded_active {
@@ -1008,6 +1132,9 @@ impl SpotikApp {
         self.config_dirty = true;
         self.local_audio
             .set_volume(self.config.volume, self.config.muted);
+        if let Some(s) = &self.soloist {
+            s.set_volume(self.config.volume, self.config.muted);
+        }
         #[cfg(feature = "librespot")]
         if let Some(player) = &self.embedded_spotify {
             player.set_volume(self.config.volume, self.config.muted);
@@ -1269,6 +1396,59 @@ impl SpotikApp {
                         }
                     }
                 }
+                AppEvent::SoloistReady(engine) => {
+                    self.soloist_starting = false;
+                    self.soloist_last_error = None;
+                    engine.set_volume(self.config.volume, self.config.muted);
+                    engine.set_shuffle(self.config.shuffle);
+                    engine.set_repeat(self.config.repeat);
+                    self.soloist = Some(engine);
+                    self.show_toast(
+                        "Spotify Soloist запущен — Lossless 24-bit/44.1 kHz готов!",
+                        false,
+                    );
+                }
+                AppEvent::SoloistFailed(err) => {
+                    self.soloist_starting = false;
+                    self.soloist_last_error = Some(err.clone());
+                    self.show_toast(format!("Soloist: {err}"), true);
+                }
+                AppEvent::SoloistEvent(ev) => match ev {
+                    SoloistEvent::Ready { .. } => {}
+                    SoloistEvent::StateChanged {
+                        is_playing,
+                        position_ms,
+                        shuffle,
+                        repeat,
+                        ..
+                    } => {
+                        if let Some(p) = is_playing {
+                            self.is_playing = p;
+                        }
+                        if let Some(pos) = position_ms {
+                            self.position_ms = pos;
+                            self.last_position_sync = Instant::now();
+                        }
+                        if let Some(sh) = shuffle {
+                            self.config.shuffle = sh;
+                        }
+                        if let Some(rep) = repeat {
+                            self.config.repeat = rep;
+                        }
+                        self.smtc.set_playback(
+                            self.is_playing,
+                            Some(Duration::from_millis(self.position_ms)),
+                        );
+                    }
+                    SoloistEvent::Disconnected => {
+                        self.soloist_starting = false;
+                        self.soloist_active = false;
+                        self.soloist = None;
+                    }
+                    SoloistEvent::Error(msg) => {
+                        self.show_toast(msg, true);
+                    }
+                },
                 #[cfg(feature = "librespot")]
                 AppEvent::LibrespotReady(player) => {
                     self.embedded_connecting = false;
@@ -1423,6 +1603,15 @@ impl SpotikApp {
     }
 
     fn update_playback_clock(&mut self) {
+        if self.soloist_active {
+            if self.is_playing {
+                let elapsed = self.last_position_sync.elapsed().as_millis() as u64;
+                self.position_ms = self.position_ms.saturating_add(elapsed);
+                self.last_position_sync = Instant::now();
+            }
+            return;
+        }
+
         #[cfg(feature = "librespot")]
         if self.embedded_active {
             if self.is_playing {
@@ -2380,6 +2569,82 @@ impl SpotikApp {
 
                 ui.add_space(12.0);
 
+                // Official Spotify Soloist (Primary Engine)
+                section_card(ui, "Spotify Soloist (основной движок)", |ui| {
+                    let (status_text, status_color) = if self.soloist.is_some() {
+                        (
+                            "Активен — Lossless 24-bit/44.1 kHz (без ошибок AudioKey).",
+                            self.accent,
+                        )
+                    } else if self.soloist_starting {
+                        ("Запуск soloist.exe и подключение WebSocket…", PALETTE.text_secondary)
+                    } else if let Some(ref err) = self.soloist_last_error {
+                        (err.as_str(), PALETTE.danger)
+                    } else {
+                        (
+                            "Укажи путь к soloist.exe и Soloist API Key (один раз с сайта Spotify Developers).",
+                            PALETTE.text_muted,
+                        )
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(status_text)
+                                .size(12.0)
+                                .color(status_color),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("soloist.exe:");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.config.soloist_path)
+                                    .desired_width(300.0)
+                                    .hint_text("Автопоиск рядом с Spotik / в папке данных"),
+                            )
+                            .changed()
+                        {
+                            self.config_dirty = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("API Key:     ");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.soloist_api_key_input)
+                                .password(true)
+                                .desired_width(300.0)
+                                .hint_text("Soloist API Key (хранится в Credential Manager)"),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if self.soloist.is_some() {
+                            if ui.button("Остановить Soloist").clicked() {
+                                self.stop_soloist();
+                            }
+                        } else if ui
+                            .add_enabled(
+                                !self.soloist_starting,
+                                egui::Button::new(
+                                    RichText::new("Запустить Soloist")
+                                        .color(Color32::BLACK)
+                                        .strong(),
+                                )
+                                .fill(self.accent),
+                            )
+                            .clicked()
+                        {
+                            self.start_soloist();
+                        }
+                        if ui.button("Скачать Soloist / ключ").clicked() {
+                            let _ = open::that("https://developer.spotify.com/");
+                        }
+                    });
+                });
+
+                ui.add_space(12.0);
+
                 // Embedded Spotify Connect receiver status card
                 #[cfg(feature = "librespot")]
                 section_card(ui, "Встроенный плеер (Spotify Connect)", |ui| {
@@ -2705,7 +2970,11 @@ impl SpotikApp {
                         {
                             self.config.shuffle = !self.config.shuffle;
                             self.config_dirty = true;
-                            if self.using_remote_spotify {
+                            if self.soloist_active {
+                                if let Some(s) = &self.soloist {
+                                    s.set_shuffle(self.config.shuffle);
+                                }
+                            } else if self.using_remote_spotify {
                                 if let Some(api) = self.spotify_api.clone() {
                                     let s = self.config.shuffle;
                                     self.rt.spawn(async move {
@@ -2782,7 +3051,11 @@ impl SpotikApp {
                         {
                             self.config.repeat = self.config.repeat.cycle();
                             self.config_dirty = true;
-                            if self.using_remote_spotify {
+                            if self.soloist_active {
+                                if let Some(s) = &self.soloist {
+                                    s.set_repeat(self.config.repeat);
+                                }
+                            } else if self.using_remote_spotify {
                                 if let Some(api) = self.spotify_api.clone() {
                                     let r = self.config.repeat;
                                     self.rt.spawn(async move {
@@ -3484,6 +3757,7 @@ impl eframe::App for SpotikApp {
     }
 
     fn on_exit(&mut self) {
+        self.stop_soloist();
         let _ = self.paths.save_config(&self.config);
     }
 }

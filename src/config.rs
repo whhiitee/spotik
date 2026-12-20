@@ -25,6 +25,8 @@ pub struct AppConfig {
     pub enable_smtc: bool,
     pub auto_check_updates: bool,
     pub proxy_url: String,
+    pub soloist_path: String,
+    pub soloist_device_name: String,
     pub recent_track_keys: Vec<String>,
 }
 
@@ -54,6 +56,8 @@ impl Default for AppConfig {
             enable_smtc: true,
             auto_check_updates: true,
             proxy_url: String::new(),
+            soloist_path: String::new(),
+            soloist_device_name: "Spotik".to_string(),
             recent_track_keys: Vec::new(),
         }
     }
@@ -68,6 +72,8 @@ pub struct AppPaths {
     pub covers_dir: PathBuf,
     pub lyrics_dir: PathBuf,
     pub librespot_cache_dir: PathBuf,
+    pub soloist_data_dir: PathBuf,
+    pub soloist_cache_dir: PathBuf,
     pub local_index_file: PathBuf,
 }
 
@@ -80,6 +86,8 @@ impl AppPaths {
         let covers_dir = cache_dir.join("covers");
         let lyrics_dir = cache_dir.join("lyrics");
         let librespot_cache_dir = cache_dir.join("librespot");
+        let soloist_data_dir = config_dir.join("soloist_data");
+        let soloist_cache_dir = cache_dir.join("soloist_cache");
         let config_file = config_dir.join("config.toml");
         let local_index_file = cache_dir.join("local_library.json");
 
@@ -87,6 +95,8 @@ impl AppPaths {
         std::fs::create_dir_all(&covers_dir)?;
         std::fs::create_dir_all(&lyrics_dir)?;
         std::fs::create_dir_all(&librespot_cache_dir)?;
+        std::fs::create_dir_all(&soloist_data_dir)?;
+        std::fs::create_dir_all(&soloist_cache_dir)?;
 
         Ok(Self {
             config_dir,
@@ -95,6 +105,8 @@ impl AppPaths {
             covers_dir,
             lyrics_dir,
             librespot_cache_dir,
+            soloist_data_dir,
+            soloist_cache_dir,
             local_index_file,
         })
     }
@@ -159,6 +171,27 @@ impl StoredTokens {
 
 const KEYRING_SERVICE: &str = "spotik-desktop";
 const KEYRING_USER: &str = "spotify-oauth-tokens";
+const KEYRING_SOLOIST_KEY: &str = "spotify-soloist-api-key";
+
+pub fn save_soloist_key_secure(key: &str) -> Result<()> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_SOLOIST_KEY)?;
+    if key.trim().is_empty() {
+        let _ = entry.delete_credential();
+    } else {
+        entry.set_password(key.trim())?;
+    }
+    Ok(())
+}
+
+pub fn load_soloist_key_secure() -> Option<String> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_SOLOIST_KEY).ok()?;
+    let val = entry.get_password().ok()?;
+    if val.trim().is_empty() {
+        None
+    } else {
+        Some(val)
+    }
+}
 
 /// Saves OAuth tokens in Windows Credential Manager (fallback: never writes plaintext unless keyring unavailable).
 pub fn save_tokens_secure(tokens: &StoredTokens) -> Result<()> {

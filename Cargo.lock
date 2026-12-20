@@ -4981,13 +4981,14 @@ dependencies = [
 
 [[package]]
 name = "spotik"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "directories",
  "eframe",
  "egui",
+ "futures-util",
  "image",
  "keyring",
  "lofty",
@@ -5004,6 +5005,7 @@ dependencies = [
  "spotatui-librespot-core",
  "spotatui-librespot-playback",
  "tokio",
+ "tokio-tungstenite",
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
