@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
@@ -341,6 +342,9 @@ impl SoloistEngine {
             bail!("Не найден файл soloist.exe: {}", binary.display());
         }
 
+        // Stop any stale soloist.exe left behind for this data directory (e.g. from older builds).
+        stop_stale_instance(data_dir.as_path());
+
         // Save the API key through stdin (`setup-api-key`) so it never appears in process command lines.
         let mut key_cmd = Command::new(&binary);
         key_cmd
@@ -350,19 +354,34 @@ impl SoloistEngine {
                 &data_dir.to_string_lossy(),
             ])
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             key_cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        if let Ok(mut key_child) = key_cmd.spawn() {
-            if let Some(mut stdin) = key_child.stdin.take() {
-                let _ = stdin.write_all(key.as_bytes());
-                let _ = stdin.write_all(b"\n");
-            }
-            let _ = key_child.wait();
+        let mut key_child = key_cmd
+            .spawn()
+            .with_context(|| format!("Не удалось запустить {} setup-api-key", binary.display()))?;
+        if let Some(mut stdin) = key_child.stdin.take() {
+            let _ = stdin.write_all(key.as_bytes());
+            let _ = stdin.write_all(b"\n");
+        }
+        let key_out = key_child
+            .wait_with_output()
+            .context("Ошибка сохранения Soloist API Key")?;
+        if !key_out.status.success() {
+            let detail = sanitize_secret(
+                &String::from_utf8_lossy(&key_out.stderr),
+                key,
+            );
+            let msg = if detail.is_empty() {
+                format!("setup-api-key завершился с кодом {}", key_out.status)
+            } else {
+                format!("setup-api-key: {detail}")
+            };
+            bail!("{msg}");
         }
 
         // Remove stale endpoint discovery files so we wait cleanly for the new instance.
@@ -397,7 +416,7 @@ impl SoloistEngine {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
         if let Some(proxy) = proxy_url.filter(|s| !s.trim().is_empty()) {
             let p = proxy.trim();
@@ -416,12 +435,21 @@ impl SoloistEngine {
             .spawn()
             .with_context(|| format!("Не удалось запустить {}", binary.display()))?;
 
+        let stderr_tail = spawn_stderr_drain(child.stderr.take());
+
         #[cfg(windows)]
         let job = attach_kill_on_close_job(&child);
 
         // Wait up to 15s for Soloist to write ws.addr / ws.port.
-        let ws_url = wait_for_ws_endpoint(&mut child, &addr_file, &port_file, Duration::from_secs(15))
-            .await?;
+        let ws_url = wait_for_ws_endpoint(
+            &mut child,
+            &stderr_tail,
+            key,
+            &addr_file,
+            &port_file,
+            Duration::from_secs(15),
+        )
+        .await?;
 
         let (ws_stream, _) = connect_async(&ws_url)
             .await
@@ -541,8 +569,95 @@ impl SoloistEngine {
     }
 }
 
+fn stop_stale_instance(data_dir: &Path) {
+    let pid_file = data_dir.join("soloist.pid");
+    let Ok(raw) = std::fs::read_to_string(&pid_file) else {
+        return;
+    };
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        return;
+    };
+    if pid == 0 {
+        return;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = Command::new("taskkill")
+            .args([
+                "/FI",
+                "IMAGENAME eq soloist.exe",
+                "/PID",
+                &pid.to_string(),
+                "/T",
+                "/F",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+    }
+}
+
+fn spawn_stderr_drain(stderr: Option<std::process::ChildStderr>) -> Arc<Mutex<String>> {
+    let buf = Arc::new(Mutex::new(String::new()));
+    if let Some(mut reader) = stderr {
+        let out = Arc::clone(&buf);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 512];
+            while let Ok(n) = reader.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let text = String::from_utf8_lossy(&chunk[..n]);
+                if let Ok(mut guard) = out.lock() {
+                    guard.push_str(&text);
+                    if guard.len() > 4096 {
+                        let cut = guard.len() - 4096;
+                        let mut safe = cut;
+                        while safe < guard.len() && !guard.is_char_boundary(safe) {
+                            safe += 1;
+                        }
+                        guard.drain(..safe);
+                    }
+                }
+            }
+        });
+    }
+    buf
+}
+
+fn sanitize_secret(raw: &str, secret: &str) -> String {
+    let trimmed = raw.trim();
+    if secret.is_empty() {
+        return trimmed.to_string();
+    }
+    trimmed.replace(secret, "***")
+}
+
+fn format_exit_error(status: &str, raw_stderr: &str, secret: &str) -> String {
+    let detail = sanitize_secret(raw_stderr, secret);
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("another session is running") {
+        return "Уже запущен другой процесс soloist.exe для этой папки данных. Закрой soloist.exe в диспетчере задач и попробуй снова.".to_string();
+    }
+    if !detail.is_empty() {
+        return format!("soloist.exe завершился ({status}): {detail}");
+    }
+    format!("soloist.exe завершился сразу после запуска ({status}).")
+}
+
 async fn wait_for_ws_endpoint(
     child: &mut Child,
+    stderr_tail: &Arc<Mutex<String>>,
+    api_key: &str,
     addr_file: &Path,
     port_file: &Path,
     timeout: Duration,
@@ -550,9 +665,12 @@ async fn wait_for_ws_endpoint(
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         if let Ok(Some(status)) = child.try_wait() {
-            bail!(
-                "soloist.exe завершился сразу после запуска (код {status}). Проверь Soloist API Key."
-            );
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let stderr = stderr_tail
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            bail!("{}", format_exit_error(&status.to_string(), &stderr, api_key));
         }
 
         if let (Ok(addr_raw), Ok(port_raw)) = (
@@ -565,7 +683,15 @@ async fn wait_for_ws_endpoint(
         }
 
         if tokio::time::Instant::now() >= deadline {
-            bail!("Истекло время ожидания WebSocket-порта от soloist.exe (15 сек).");
+            let stderr = stderr_tail
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let detail = sanitize_secret(&stderr, api_key);
+            if detail.is_empty() {
+                bail!("Истекло время ожидания WebSocket-порта от soloist.exe (15 сек).");
+            }
+            bail!("Истекло время ожидания WebSocket-порта от soloist.exe (15 сек): {detail}");
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
@@ -677,5 +803,23 @@ mod tests {
             }
             _ => panic!("unexpected variant"),
         }
+    }
+
+    #[test]
+    fn formats_soloist_exit_error_without_leaking_key() {
+        let lock_msg = format_exit_error(
+            "exit code: 1",
+            "Error: another session is running for data directory \"C:\\data\".",
+            "secret-key",
+        );
+        assert!(lock_msg.contains("Уже запущен другой процесс"));
+
+        let generic = format_exit_error(
+            "exit code: 1",
+            "Auth failed for secret-key",
+            "secret-key",
+        );
+        assert!(generic.contains("Auth failed for ***"));
+        assert!(!generic.contains("secret-key"));
     }
 }
