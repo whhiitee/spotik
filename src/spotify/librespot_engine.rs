@@ -187,9 +187,11 @@ impl EmbeddedSpotifyPlayer {
                     PlayerEvent::EndOfTrack { .. } => {
                         let _ = tx.send(LibrespotEvent::EndOfTrack);
                     }
-                    PlayerEvent::Unavailable { track_id, .. } => {
+                    PlayerEvent::Unavailable {
+                        track_id, reason, ..
+                    } => {
                         let _ = tx.send(LibrespotEvent::Error(format!(
-                            "Трек недоступен ({track_id})"
+                            "Трек недоступен ({track_id}): {reason:?}"
                         )));
                     }
                     _ => {}
