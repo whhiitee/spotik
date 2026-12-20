@@ -73,6 +73,7 @@ pub struct AppPaths {
     pub config_file: PathBuf,
     pub covers_dir: PathBuf,
     pub lyrics_dir: PathBuf,
+    #[allow(dead_code)]
     pub librespot_cache_dir: PathBuf,
     pub soloist_data_dir: PathBuf,
     pub soloist_cache_dir: PathBuf,

@@ -496,6 +496,46 @@ impl SpotikApp {
         self.soloist_active = false;
     }
 
+    fn pick_and_install_soloist(&mut self) {
+        let picked = rfd::FileDialog::new()
+            .set_title("Выбери soloist.exe или архив soloist*.zip")
+            .add_filter("Spotify Soloist (exe, zip)", &["exe", "zip"])
+            .pick_file();
+        let Some(src) = picked else {
+            return;
+        };
+        self.install_soloist_path(&src);
+    }
+
+    fn auto_import_soloist_from_downloads(&mut self) {
+        let Some(found) = SoloistEngine::find_in_downloads() else {
+            self.show_toast(
+                "В «Загрузках» и на «Рабочем столе» soloist.exe / *.zip не найден.",
+                true,
+            );
+            return;
+        };
+        self.install_soloist_path(&found);
+    }
+
+    fn install_soloist_path(&mut self, src: &std::path::Path) {
+        match SoloistEngine::install_from_path(src, &self.paths.soloist_data_dir) {
+            Ok(installed) => {
+                self.config.soloist_path = installed.to_string_lossy().to_string();
+                self.config_dirty = true;
+                self.soloist_last_error = None;
+                self.show_toast("soloist.exe успешно установлен!", false);
+                if !self.soloist_api_key_input.trim().is_empty() {
+                    self.start_soloist();
+                }
+            }
+            Err(e) => {
+                self.soloist_last_error = Some(e.to_string());
+                self.show_toast(format!("Ошибка установки Soloist: {e}"), true);
+            }
+        }
+    }
+
     fn connect_with_tokens(&mut self, tokens: crate::config::StoredTokens) {
         let api = SpotifyApiClient::new(
             self.http.clone(),
@@ -2616,26 +2656,44 @@ impl SpotikApp {
                         )
                         .wrap(),
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        ui.label("soloist.exe:");
+                        ui.allocate_ui_with_layout(
+                            vec2(82.0, 22.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.label(RichText::new("soloist.exe:").color(PALETTE.text_secondary));
+                            },
+                        );
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut self.config.soloist_path)
-                                    .desired_width(300.0)
-                                    .hint_text("Автопоиск рядом с Spotik / в папке данных"),
+                                    .desired_width(240.0)
+                                    .hint_text("Автопоиск рядом с Spotik"),
                             )
                             .changed()
                         {
                             self.config_dirty = true;
                         }
+                        if ui.button("Выбрать…").clicked() {
+                            self.pick_and_install_soloist();
+                        }
+                        if ui.button("Найти в Загрузках").clicked() {
+                            self.auto_import_soloist_from_downloads();
+                        }
                     });
                     ui.horizontal(|ui| {
-                        ui.label("API Key:     ");
+                        ui.allocate_ui_with_layout(
+                            vec2(82.0, 22.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.label(RichText::new("API Key:").color(PALETTE.text_secondary));
+                            },
+                        );
                         ui.add(
                             egui::TextEdit::singleline(&mut self.soloist_api_key_input)
                                 .password(true)
-                                .desired_width(300.0)
+                                .desired_width(340.0)
                                 .hint_text("Soloist API Key (хранится в Credential Manager)"),
                         );
                     });
@@ -3664,22 +3722,40 @@ impl SpotikApp {
                                         "Укажи путь к soloist.exe (или положи в папку данных)"
                                     };
                                     ui.horizontal(|ui| {
-                                        ui.label("Путь:");
+                                        ui.allocate_ui_with_layout(
+                                            vec2(48.0, 22.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.label("Файл:");
+                                            },
+                                        );
                                         if ui
                                             .add(
                                                 egui::TextEdit::singleline(
                                                     &mut self.config.soloist_path,
                                                 )
-                                                .desired_width(370.0)
+                                                .desired_width(240.0)
                                                 .hint_text(bin_hint),
                                             )
                                             .changed()
                                         {
                                             self.config_dirty = true;
                                         }
+                                        if ui.button("Выбрать…").clicked() {
+                                            self.pick_and_install_soloist();
+                                        }
+                                        if ui.button("Найти").clicked() {
+                                            self.auto_import_soloist_from_downloads();
+                                        }
                                     });
                                     ui.horizontal(|ui| {
-                                        ui.label("Ключ:");
+                                        ui.allocate_ui_with_layout(
+                                            vec2(48.0, 22.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.label("Ключ:");
+                                            },
+                                        );
                                         ui.add(
                                             egui::TextEdit::singleline(&mut self.soloist_api_key_input)
                                                 .password(true)
@@ -3882,7 +3958,7 @@ impl SpotikApp {
                 });
         }
 
-        // Toast Notification (wide horizontal pill, never squeezed vertically)
+        // Toast Notification (bottom-right above player bar so it never covers headings)
         if let Some(ref toast) = self.toast {
             if Instant::now() >= toast.expires_at {
                 self.toast = None;
@@ -3893,7 +3969,11 @@ impl SpotikApp {
                     self.accent
                 };
                 egui::Area::new(egui::Id::unique("toast_area"))
-                    .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 16.0))
+                    .order(egui::Order::Tooltip)
+                    .anchor(
+                        egui::Align2::RIGHT_BOTTOM,
+                        vec2(-18.0, -(PLAYER_BAR_HEIGHT + 12.0)),
+                    )
                     .show(ctx, |ui| {
                         egui::Frame::NONE
                             .fill(PALETTE.bg_elevated)
@@ -3901,7 +3981,7 @@ impl SpotikApp {
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(Margin::symmetric(16, 10))
                             .show(ui, |ui| {
-                                ui.set_max_width(520.0);
+                                ui.set_max_width(440.0);
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(&toast.message)
@@ -4182,7 +4262,7 @@ fn section_card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            ui.set_width((ui.available_width() - 12.0).max(220.0));
             ui.label(
                 RichText::new(title)
                     .size(14.5)

@@ -55,7 +55,7 @@ pub fn show_track_table(
         });
     }
 
-    let total_w = ui.available_width();
+    let total_w = (ui.available_width() - 10.0).max(220.0);
     let idx_w = 34.0;
     let like_w = 32.0;
     let dur_w = 56.0;

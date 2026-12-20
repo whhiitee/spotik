@@ -14,8 +14,11 @@ const AUTH_ENDPOINT: &str = "https://accounts.spotify.com/authorize";
 const TOKEN_ENDPOINT: &str = "https://accounts.spotify.com/api/token";
 
 /// First-party desktop Client ID trusted by Spotify's `client-token` and `login5` audio servers.
+#[cfg(feature = "librespot")]
 pub const LIBRESPOT_CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
+#[cfg(feature = "librespot")]
 pub const LIBRESPOT_REDIRECT_PORT: u16 = 8898;
+#[cfg(feature = "librespot")]
 pub const LIBRESPOT_REDIRECT_PATH: &str = "/login";
 
 const SCOPES: &str = "\
@@ -72,6 +75,7 @@ pub async fn login_pkce(
 
 /// Runs OAuth 2.0 PKCE using Spotify's first-party desktop Client ID so `librespot` (`login5`)
 /// accepts the resulting access token and caches reusable session credentials on disk.
+#[cfg(feature = "librespot")]
 pub async fn login_pkce_librespot(client: &reqwest::Client) -> Result<StoredTokens> {
     let redirect = format!("http://127.0.0.1:{LIBRESPOT_REDIRECT_PORT}{LIBRESPOT_REDIRECT_PATH}");
     login_pkce_custom(

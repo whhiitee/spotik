@@ -14,11 +14,16 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone)]
 pub enum SoloistEvent {
-    Ready { ws_url: String },
+    Ready {
+        #[allow(dead_code)]
+        ws_url: String,
+    },
     StateChanged {
         is_playing: Option<bool>,
         position_ms: Option<u64>,
+        #[allow(dead_code)]
         duration_ms: Option<u64>,
+        #[allow(dead_code)]
         volume_percent: Option<u32>,
         shuffle: Option<bool>,
         repeat: Option<RepeatMode>,
@@ -82,6 +87,117 @@ impl SoloistEngine {
         }
 
         None
+    }
+
+    /// Scans the user's Downloads and Desktop folders for `soloist.exe` or a `soloist*.zip` archive.
+    pub fn find_in_downloads() -> Option<PathBuf> {
+        let user_dirs = directories::UserDirs::new()?;
+        let mut search_dirs = Vec::new();
+        if let Some(d) = user_dirs.download_dir() {
+            search_dirs.push(d.to_path_buf());
+        }
+        if let Some(d) = user_dirs.desktop_dir() {
+            search_dirs.push(d.to_path_buf());
+        }
+
+        // First prefer an already extracted soloist.exe.
+        for dir in &search_dirs {
+            let direct = dir.join("soloist.exe");
+            if direct.is_file() {
+                return Some(direct);
+            }
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.filter_map(|e| e.ok()) {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        let nested = p.join("soloist.exe");
+                        if nested.is_file() {
+                            return Some(nested);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Fall back to a downloaded soloist*.zip archive.
+        for dir in &search_dirs {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.filter_map(|e| e.ok()) {
+                    let p = entry.path();
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if name.contains("soloist") && name.ends_with(".zip") {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Copies `soloist.exe` (or extracts it from a `.zip` archive) into `data_dir\soloist.exe`.
+    pub fn install_from_path(src: &Path, data_dir: &Path) -> Result<PathBuf> {
+        std::fs::create_dir_all(data_dir)?;
+        let dest = data_dir.join("soloist.exe");
+        let ext = src
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        if ext == "zip" {
+            let temp_extract = std::env::temp_dir().join("spotik_soloist_extract");
+            let _ = std::fs::remove_dir_all(&temp_extract);
+            std::fs::create_dir_all(&temp_extract)?;
+
+            let zip_esc = src.to_string_lossy().replace('\'', "''");
+            let out_esc = temp_extract.to_string_lossy().replace('\'', "''");
+            let status = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &format!("Expand-Archive -LiteralPath '{zip_esc}' -DestinationPath '{out_esc}' -Force"),
+                ])
+                .status()
+                .context("Не удалось распаковать архив Soloist")?;
+
+            if !status.success() {
+                bail!("Ошибка распаковки архива {}.", src.display());
+            }
+
+            let found = walkdir::WalkDir::new(&temp_extract)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .map(|e| e.into_path())
+                .find(|p| {
+                    p.is_file()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map(|n| n.eq_ignore_ascii_case("soloist.exe"))
+                            .unwrap_or(false)
+                });
+
+            let Some(extracted_exe) = found else {
+                let _ = std::fs::remove_dir_all(&temp_extract);
+                bail!("Внутри архива не найден soloist.exe.");
+            };
+
+            std::fs::copy(&extracted_exe, &dest)
+                .context("Не удалось скопировать soloist.exe в папку данных")?;
+            let _ = std::fs::remove_dir_all(&temp_extract);
+            return Ok(dest);
+        }
+
+        std::fs::copy(src, &dest)
+            .with_context(|| format!("Не удалось скопировать {} в {}", src.display(), dest.display()))?;
+        Ok(dest)
     }
 
     /// Spawns `soloist.exe` with `--ws` enabled and connects to its local WebSocket server.
@@ -207,10 +323,12 @@ impl SoloistEngine {
         self.send(json!({ "type": "command", "command": "pause" }));
     }
 
+    #[allow(dead_code)]
     pub fn next(&self) {
         self.send(json!({ "type": "command", "command": "next" }));
     }
 
+    #[allow(dead_code)]
     pub fn previous(&self) {
         self.send(json!({ "type": "command", "command": "previous" }));
     }

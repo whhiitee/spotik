@@ -1,4 +1,7 @@
-use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Margin, Stroke, Style, Visuals};
+use egui::{
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin, Stroke, Style,
+    TextStyle, Visuals,
+};
 use std::sync::Arc;
 
 /// Minimalist Windows 11 Obsidian dark palette inspired by Fluent Dark & Spotify.
@@ -38,7 +41,7 @@ pub const SIDEBAR_WIDTH: f32 = 200.0;
 pub const SIDEBAR_WIDTH_COMPACT: f32 = 58.0;
 pub const PLAYER_BAR_HEIGHT: f32 = 74.0;
 
-/// Loads native Windows 11 Segoe UI / Consolas fonts so Cyrillic & Latin render razor-sharp.
+/// Loads native Windows 11 Segoe UI / Segoe UI Semibold / Consolas fonts so Cyrillic & Latin render razor-sharp.
 pub fn install_windows_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
@@ -46,6 +49,10 @@ pub fn install_windows_fonts(ctx: &egui::Context) {
         r"C:\Windows\Fonts\segoeui.ttf",
         r"C:\Windows\Fonts\SegoeUI.ttf",
         r"C:\Windows\Fonts\calibri.ttf",
+    ];
+    let semibold_candidates = [
+        r"C:\Windows\Fonts\seguisb.ttf",
+        r"C:\Windows\Fonts\segoeuib.ttf",
     ];
     let mono_candidates = [
         r"C:\Windows\Fonts\consola.ttf",
@@ -63,6 +70,21 @@ pub fn install_windows_fonts(ctx: &egui::Context) {
                 .entry(FontFamily::Proportional)
                 .or_default()
                 .insert(0, "segoe_ui".to_owned());
+            break;
+        }
+    }
+
+    for path in semibold_candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "segoe_ui_semibold".to_owned(),
+                Arc::new(FontData::from_owned(bytes)),
+            );
+            fonts
+                .families
+                .entry(FontFamily::Name("Semibold".into()))
+                .or_default()
+                .insert(0, "segoe_ui_semibold".to_owned());
             break;
         }
     }
@@ -141,11 +163,19 @@ pub fn apply_theme(ctx: &egui::Context, accent: Color32) {
     visuals.widgets.active.corner_radius = CornerRadius::same(6);
 
     style.visuals = visuals;
-    style.spacing.item_spacing = egui::vec2(7.0, 5.0);
-    style.spacing.button_padding = egui::vec2(10.0, 5.0);
-    style.spacing.window_margin = Margin::same(12);
-    style.spacing.slider_width = 104.0;
-    style.spacing.scroll.bar_width = 5.0;
+    style.text_styles = [
+        (TextStyle::Heading, FontId::new(22.0, FontFamily::Proportional)),
+        (TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
+        (TextStyle::Button, FontId::new(12.5, FontFamily::Proportional)),
+        (TextStyle::Small, FontId::new(11.0, FontFamily::Proportional)),
+        (TextStyle::Monospace, FontId::new(11.5, FontFamily::Monospace)),
+    ]
+    .into();
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.window_margin = Margin::same(14);
+    style.spacing.slider_width = 108.0;
+    style.spacing.scroll.bar_width = 6.0;
     style.spacing.scroll.floating = true;
 
     ctx.set_style_of(egui::Theme::Dark, style);
