@@ -9,6 +9,7 @@ pub enum TrackAction {
     PlayAt(usize),
     AddToQueue(Track),
     ToggleLike(Track),
+    StartWaveFrom(Track),
 }
 
 /// High-performance virtualized track list (`ScrollArea::show_rows`).
@@ -284,6 +285,10 @@ pub fn show_track_table(
                     }
                     if ui.button("Добавить в очередь").clicked() {
                         action = Some(TrackAction::AddToQueue(track.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Запустить волну по треку").clicked() {
+                        action = Some(TrackAction::StartWaveFrom(track.clone()));
                         ui.close();
                     }
                     let like_label = if track.liked {

@@ -259,6 +259,7 @@ impl LyricsData {
 pub enum AppView {
     #[default]
     Home,
+    Wave,
     LikedSongs,
     LocalMusic,
     Search,

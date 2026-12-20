@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 use crate::models::{AudioQuality, EqSettings, RepeatMode};
+use crate::wave::WaveMode;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -32,6 +33,7 @@ pub struct AppConfig {
     pub onboarding_dismissed: bool,
     pub local_liked_keys: Vec<String>,
     pub recent_track_keys: Vec<String>,
+    pub wave_mode: WaveMode,
 }
 
 impl Default for AppConfig {
@@ -65,6 +67,7 @@ impl Default for AppConfig {
             onboarding_dismissed: false,
             local_liked_keys: Vec::new(),
             recent_track_keys: Vec::new(),
+            wave_mode: WaveMode::Balanced,
         }
     }
 }
@@ -82,6 +85,7 @@ pub struct AppPaths {
     pub soloist_data_dir: PathBuf,
     pub soloist_cache_dir: PathBuf,
     pub local_index_file: PathBuf,
+    pub wave_profile_file: PathBuf,
 }
 
 impl AppPaths {
@@ -97,6 +101,7 @@ impl AppPaths {
         let soloist_cache_dir = cache_dir.join("soloist_cache");
         let config_file = config_dir.join("config.toml");
         let local_index_file = cache_dir.join("local_library.json");
+        let wave_profile_file = config_dir.join("wave_profile.json");
 
         std::fs::create_dir_all(&config_dir)?;
         std::fs::create_dir_all(&covers_dir)?;
@@ -115,6 +120,7 @@ impl AppPaths {
             soloist_data_dir,
             soloist_cache_dir,
             local_index_file,
+            wave_profile_file,
         })
     }
 
@@ -223,6 +229,27 @@ const KEYRING_SERVICE: &str = "spotik-desktop";
 const KEYRING_USER: &str = "spotify-oauth-tokens";
 const KEYRING_SOLOIST_KEY: &str = "spotify-soloist-api-key";
 const KEYRING_PROXY_URL: &str = "spotify-proxy-url";
+const KEYRING_LASTFM_KEY: &str = "lastfm-api-key";
+
+pub fn save_lastfm_key_secure(key: &str) -> Result<()> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_LASTFM_KEY)?;
+    if key.trim().is_empty() {
+        let _ = entry.delete_credential();
+    } else {
+        entry.set_password(key.trim())?;
+    }
+    Ok(())
+}
+
+pub fn load_lastfm_key_secure() -> Option<String> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_LASTFM_KEY).ok()?;
+    let val = entry.get_password().ok()?;
+    if val.trim().is_empty() {
+        None
+    } else {
+        Some(val)
+    }
+}
 
 pub fn save_proxy_secure(proxy: &str) -> Result<()> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_PROXY_URL)?;

@@ -13,8 +13,9 @@ use crate::audio::LocalAudioEngine;
 use crate::audio::local::{load_local_index, save_local_index, scan_folders};
 use crate::cache::{ArtworkCache, DecodedArtwork, load_artwork_async};
 use crate::config::{
-    AppConfig, AppPaths, delete_tokens_secure, load_proxy_secure, load_soloist_key_secure,
-    load_tokens_secure, save_proxy_secure, save_soloist_key_secure, save_tokens_secure,
+    AppConfig, AppPaths, delete_tokens_secure, load_lastfm_key_secure, load_proxy_secure,
+    load_soloist_key_secure, load_tokens_secure, save_lastfm_key_secure, save_proxy_secure,
+    save_soloist_key_secure, save_tokens_secure,
 };
 use crate::lyrics::fetch_lyrics;
 use crate::models::{
@@ -42,6 +43,7 @@ use crate::updater::{
     APP_VERSION, UpdateInfo, UpdateProgress, build_http_client, check_for_update,
     download_update, effective_proxy_url, launch_installer,
 };
+use crate::wave::{WaveBatch, WaveMode, WaveProfile, fetch_wave_batch};
 
 enum AppEvent {
     SpotifyConnected {
@@ -63,6 +65,10 @@ enum AppEvent {
     },
     SearchCompleted(SearchResults),
     SearchFailed(String),
+    WaveBatchLoaded {
+        batch: WaveBatch,
+        replace_and_play: bool,
+    },
     LikeToggleFailed {
         key: String,
         revert_to: bool,
@@ -171,6 +177,14 @@ pub struct SpotikApp {
     liked_filter: String,
     local_liked_keys: HashSet<String>,
 
+    // My Wave ("Моя волна")
+    wave_active: bool,
+    wave_loading: bool,
+    wave_profile: WaveProfile,
+    wave_seed_track: Option<Track>,
+    wave_source_label: String,
+    lastfm_api_key_input: String,
+
     // Search & Command Palette
     search_input: String,
     search_results: SearchResults,
@@ -226,6 +240,7 @@ impl SpotikApp {
         install_windows_fonts(&cc.egui_ctx);
         apply_theme(&cc.egui_ctx, accent);
 
+        let wave_profile = WaveProfile::load(&paths.wave_profile_file);
         let mut app = Self {
             rt,
             http,
@@ -277,6 +292,12 @@ impl SpotikApp {
             local_filter: String::new(),
             liked_filter: String::new(),
             local_liked_keys,
+            wave_active: false,
+            wave_loading: false,
+            wave_profile,
+            wave_seed_track: None,
+            wave_source_label: String::new(),
+            lastfm_api_key_input: load_lastfm_key_secure().unwrap_or_default(),
             search_input: String::new(),
             search_results: SearchResults::default(),
             search_dirty_at: None,
@@ -936,9 +957,101 @@ impl SpotikApp {
         if list.is_empty() || start_index >= list.len() {
             return;
         }
+        self.wave_active = false;
         self.queue = list;
         self.queue_index = Some(start_index);
         self.play_current_queue_item();
+    }
+
+    fn start_wave(&mut self, seed_track: Option<Track>, switch_view: bool) {
+        self.wave_active = true;
+        self.wave_seed_track = seed_track;
+        if switch_view {
+            self.view = AppView::Wave;
+        }
+        self.request_more_wave_tracks(true);
+    }
+
+    fn set_wave_mode(&mut self, mode: WaveMode) {
+        if self.config.wave_mode == mode {
+            return;
+        }
+        self.config.wave_mode = mode;
+        self.config_dirty = true;
+        if self.wave_active {
+            self.request_more_wave_tracks(true);
+        }
+    }
+
+    fn save_wave_profile(&self) {
+        self.wave_profile.save(&self.paths.wave_profile_file);
+    }
+
+    fn dislike_current_wave_track(&mut self) {
+        let Some(track) = self.current_track().cloned() else {
+            return;
+        };
+        let key = track.key();
+        self.wave_profile.record_dislike(&track);
+        self.save_wave_profile();
+        self.queue.retain(|t| t.key() != key);
+        self.show_toast(format!("Не будем предлагать «{}»", track.title), false);
+        if let Some(idx) = self.queue_index {
+            if idx < self.queue.len() {
+                self.play_current_queue_item();
+            } else if self.wave_active {
+                self.request_more_wave_tracks(true);
+            } else {
+                self.queue_index = None;
+                self.is_playing = false;
+            }
+        }
+    }
+
+    fn request_more_wave_tracks(&mut self, replace_and_play: bool) {
+        if self.wave_loading {
+            return;
+        }
+        self.wave_loading = true;
+        let api = self.spotify_api.clone();
+        let http = self.http.clone();
+        let lastfm_key = load_lastfm_key_secure().or_else(|| {
+            let k = self.lastfm_api_key_input.trim().to_string();
+            if k.is_empty() { None } else { Some(k) }
+        });
+        let mode = self.config.wave_mode;
+        let seed_track = self.wave_seed_track.clone();
+        let liked_tracks = self.liked_tracks.clone();
+        let recent_tracks = self.recent_tracks.clone();
+        let local_tracks = self.local_tracks.clone();
+        let profile = self.wave_profile.clone();
+        let exclude_keys: HashSet<String> = if replace_and_play {
+            HashSet::new()
+        } else {
+            self.queue.iter().map(|t| t.key()).collect()
+        };
+        let tx = self.event_tx.clone();
+
+        self.rt.spawn(async move {
+            let batch = fetch_wave_batch(
+                api,
+                http,
+                lastfm_key,
+                mode,
+                seed_track,
+                liked_tracks,
+                recent_tracks,
+                local_tracks,
+                profile,
+                exclude_keys,
+                8,
+            )
+            .await;
+            let _ = tx.send(AppEvent::WaveBatchLoaded {
+                batch,
+                replace_and_play,
+            });
+        });
     }
 
     fn play_current_queue_item(&mut self) {
@@ -946,12 +1059,23 @@ impl SpotikApp {
             return;
         };
 
-        // Record recent history
+        // Record recent history and My Wave taste profile
+        self.wave_profile.record_play(&track);
+        self.save_wave_profile();
         let key = track.key();
         self.config.recent_track_keys.retain(|k| k != &key);
         self.config.recent_track_keys.insert(0, key);
         self.config.recent_track_keys.truncate(30);
         self.config_dirty = true;
+
+        // Pre-fetch next batch when My Wave nears the end of the queue.
+        if self.wave_active {
+            if let Some(idx) = self.queue_index {
+                if self.queue.len().saturating_sub(idx + 1) <= 3 {
+                    self.request_more_wave_tracks(false);
+                }
+            }
+        }
 
         self.position_ms = 0;
         self.last_position_sync = Instant::now();
@@ -1186,6 +1310,16 @@ impl SpotikApp {
         let Some(idx) = self.queue_index else {
             return;
         };
+        // Learn from how long the current track was played.
+        if let Some(cur) = self.queue.get(idx).cloned() {
+            let dur = cur.duration_ms.max(1);
+            if self.position_ms * 100 / dur >= 75 {
+                self.wave_profile.record_finish(&cur);
+            } else {
+                self.wave_profile.record_skip(&cur, self.position_ms);
+            }
+            self.save_wave_profile();
+        }
         let next_idx = if self.config.repeat == RepeatMode::One {
             idx
         } else if self.config.shuffle && self.queue.len() > 1 {
@@ -1196,6 +1330,9 @@ impl SpotikApp {
             r
         } else if idx + 1 < self.queue.len() {
             idx + 1
+        } else if self.wave_active {
+            self.request_more_wave_tracks(true);
+            return;
         } else if self.config.repeat == RepeatMode::All {
             0
         } else {
@@ -1329,6 +1466,8 @@ impl SpotikApp {
             }
             TrackSource::Spotify { id, .. } => {
                 let new_liked = !track.liked;
+                self.wave_profile.record_like(&track, new_liked);
+                self.save_wave_profile();
                 let id_owned = id.clone();
                 for list in [
                     &mut self.liked_tracks,
@@ -1446,6 +1585,27 @@ impl SpotikApp {
                 AppEvent::SearchFailed(msg) => {
                     self.search_loading = false;
                     self.show_toast(msg, true);
+                }
+                AppEvent::WaveBatchLoaded {
+                    batch,
+                    replace_and_play,
+                } => {
+                    self.wave_loading = false;
+                    if !batch.source_label.is_empty() {
+                        self.wave_source_label = batch.source_label;
+                    }
+                    if batch.tracks.is_empty() {
+                        self.show_toast(
+                            "Не удалось подобрать треки для волны. Попробуй войти в Spotify или сменить режим.",
+                            true,
+                        );
+                    } else if replace_and_play {
+                        self.queue = batch.tracks;
+                        self.queue_index = Some(0);
+                        self.play_current_queue_item();
+                    } else {
+                        self.queue.extend(batch.tracks);
+                    }
                 }
                 AppEvent::LikeToggleFailed {
                     key,
@@ -1960,6 +2120,7 @@ impl SpotikApp {
 
         let nav_items = [
             (AppView::LikedSongs, "Любимые", Icon::Heart { filled: true }),
+            (AppView::Wave, "Моя волна", Icon::Wave),
             (AppView::Search, "Поиск", Icon::Search),
             (AppView::Settings, "Настройки", Icon::Settings),
         ];
@@ -2074,6 +2235,7 @@ impl SpotikApp {
     fn draw_main_content(&mut self, ui: &mut Ui, requested_art: &mut Vec<String>) {
         match self.view.clone() {
             AppView::Home | AppView::LikedSongs => self.draw_liked(ui, requested_art),
+            AppView::Wave => self.draw_wave_view(ui, requested_art),
             AppView::LocalMusic => self.draw_local_music(ui, requested_art),
             AppView::Search => self.draw_search(ui, requested_art),
             AppView::Playlist { name, .. } => self.draw_playlist_view(ui, &name, requested_art),
@@ -2081,6 +2243,477 @@ impl SpotikApp {
             AppView::Lyrics => self.draw_lyrics_view(ui, requested_art),
             AppView::Queue => self.draw_queue_view(ui),
             AppView::Settings => self.draw_settings_view(ui),
+        }
+    }
+
+    fn draw_wave_view(&mut self, ui: &mut Ui, requested_art: &mut Vec<String>) {
+        let accent = self.accent;
+        let t = ui.ctx().input(|i| i.time) as f32;
+        if self.wave_active && self.is_playing {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
+
+        // Top mode selector header
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Моя волна")
+                        .size(26.0)
+                        .strong()
+                        .color(PALETTE.text_primary),
+                );
+                let subtitle = if !self.wave_source_label.is_empty() && self.wave_active {
+                    format!(
+                        "{}  ·  {}",
+                        self.config.wave_mode.description_ru(),
+                        self.wave_source_label
+                    )
+                } else {
+                    self.config.wave_mode.description_ru().to_string()
+                };
+                ui.label(RichText::new(subtitle).size(13.0).color(PALETTE.text_secondary));
+            });
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for mode in [WaveMode::Discovery, WaveMode::Balanced, WaveMode::Familiar] {
+                    let selected = self.config.wave_mode == mode;
+                    let btn = egui::Button::new(
+                        RichText::new(mode.label_ru())
+                            .size(13.0)
+                            .strong()
+                            .color(if selected {
+                                Color32::from_rgb(10, 12, 14)
+                            } else {
+                                PALETTE.text_secondary
+                            }),
+                    )
+                    .fill(if selected {
+                        accent
+                    } else {
+                        PALETTE.bg_surface
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if selected {
+                            accent
+                        } else {
+                            PALETTE.border_subtle
+                        },
+                    ))
+                    .corner_radius(16.0);
+                    if ui.add(btn).clicked() {
+                        self.set_wave_mode(mode);
+                    }
+                }
+            });
+        });
+
+        // Optional seed badge
+        if let Some(seed) = self.wave_seed_track.clone() {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                egui::Frame::NONE
+                    .fill(with_alpha(accent, 22))
+                    .stroke(Stroke::new(1.0, with_alpha(accent, 80)))
+                    .corner_radius(12.0)
+                    .inner_margin(Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("По треку: {} — {}", seed.title, seed.artist))
+                                    .size(12.0)
+                                    .color(accent),
+                            );
+                            if ui.small_button("×").clicked() {
+                                self.wave_seed_track = None;
+                                if self.wave_active {
+                                    self.request_more_wave_tracks(true);
+                                }
+                            }
+                        });
+                    });
+            });
+        }
+
+        ui.add_space(12.0);
+
+        // Animated Yandex-Music-inspired orb stage
+        let stage_h = 270.0;
+        let stage_w = ui.available_width();
+        let (stage_rect, _) = ui.allocate_exact_size(vec2(stage_w, stage_h), Sense::hover());
+        ui.painter().rect_filled(
+            stage_rect,
+            16.0,
+            blend(PALETTE.bg_surface, accent, 0.08),
+        );
+        ui.painter().rect_stroke(
+            stage_rect,
+            16.0,
+            Stroke::new(1.0, with_alpha(accent, 45)),
+            egui::StrokeKind::Inside,
+        );
+
+        let orb_center = pos2(stage_rect.center().x, stage_rect.top() + 112.0);
+        let pulse = if self.wave_active && self.is_playing {
+            (t * 2.2).sin() * 6.0
+        } else {
+            0.0
+        };
+
+        // Ambient concentric animated wave rings
+        for ring in 0..4 {
+            let rf = ring as f32;
+            let phase = t * 1.4 - rf * 0.7;
+            let base_r = 66.0 + rf * 24.0 + if self.wave_active && self.is_playing {
+                (phase.sin() * 0.5 + 0.5) * 10.0
+            } else {
+                0.0
+            };
+            let alpha = (48.0 - rf * 10.0).max(8.0) as u8;
+            ui.painter()
+                .circle_filled(orb_center, base_r, with_alpha(accent, alpha / 2));
+            ui.painter().circle_stroke(
+                orb_center,
+                base_r,
+                Stroke::new(1.4, with_alpha(accent, alpha)),
+            );
+        }
+
+        // Floating smooth audio wave line behind the orb
+        let wave_pts: Vec<egui::Pos2> = (-28..=28)
+            .map(|i| {
+                let u = i as f32 / 28.0;
+                let env = (1.0 - u * u).powf(1.2).max(0.0);
+                let amp = if self.wave_active && self.is_playing {
+                    20.0 + (t * 3.1 + u * 5.0).sin() * 8.0
+                } else {
+                    10.0
+                };
+                let y = orb_center.y + (u * 7.0 + t * if self.wave_active && self.is_playing { 2.6 } else { 0.0 }).sin() * amp * env;
+                pos2(orb_center.x + u * (stage_w * 0.42).min(300.0), y)
+            })
+            .collect();
+        ui.painter().add(egui::Shape::line(
+            wave_pts,
+            Stroke::new(2.0, with_alpha(accent, 95)),
+        ));
+
+        // Center orb with album cover when playing in wave mode
+        let orb_r = 54.0 + pulse * 0.35;
+        let orb_rect = Rect::from_center_size(orb_center, vec2(orb_r * 2.0, orb_r * 2.0));
+        let mut drew_cover = false;
+        if self.wave_active {
+            if let Some(track) = self.current_track().cloned() {
+                if let Some(key) = track.cover_cache_key() {
+                    if let Some((tex, _)) = self.artwork.get(&key) {
+                        egui::Image::from_texture(tex)
+                            .corner_radius(CornerRadius::same(orb_r.round() as u8))
+                            .paint_at(ui, orb_rect);
+                        ui.painter().circle_stroke(orb_center, orb_r, Stroke::new(2.5, accent));
+                        drew_cover = true;
+                    } else if self.artwork.should_request(&key) {
+                        requested_art.push(key);
+                    }
+                }
+            }
+        }
+        if !drew_cover {
+            ui.painter().circle_filled(orb_center, orb_r, accent);
+            draw_icon(
+                ui,
+                Rect::from_center_size(orb_center, vec2(44.0, 44.0)),
+                Icon::Wave,
+                Color32::from_rgb(10, 12, 14),
+            );
+        }
+
+        // Now playing text & controls inside stage
+        let info_y = stage_rect.top() + 190.0;
+        if self.wave_active {
+            if let Some(track) = self.current_track().cloned() {
+                ui.painter().text(
+                    pos2(stage_rect.center().x, info_y),
+                    egui::Align2::CENTER_CENTER,
+                    &track.title,
+                    egui::FontId::new(19.0, egui::FontFamily::Name("Semibold".into())),
+                    PALETTE.text_primary,
+                );
+                ui.painter().text(
+                    pos2(stage_rect.center().x, info_y + 22.0),
+                    egui::Align2::CENTER_CENTER,
+                    &track.artist,
+                    egui::FontId::proportional(13.5),
+                    PALETTE.text_secondary,
+                );
+
+                let btn_y = stage_rect.bottom() - 28.0;
+                // Dislike
+                let dis_rect = Rect::from_center_size(pos2(stage_rect.center().x - 84.0, btn_y), vec2(38.0, 38.0));
+                let dis_resp = ui
+                    .interact(dis_rect, ui.scope_id().with("wave_dislike"), Sense::click())
+                    .on_hover_text("Не нравится — пропустить и не предлагать");
+                if dis_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                ui.painter().circle_filled(
+                    dis_rect.center(),
+                    18.0,
+                    if dis_resp.hovered() {
+                        with_alpha(PALETTE.danger, 55)
+                    } else {
+                        PALETTE.bg_elevated
+                    },
+                );
+                draw_icon(
+                    ui,
+                    dis_rect.shrink(9.5),
+                    Icon::ThumbsDown,
+                    if dis_resp.hovered() {
+                        PALETTE.danger
+                    } else {
+                        PALETTE.text_secondary
+                    },
+                );
+                if dis_resp.clicked() {
+                    self.dislike_current_wave_track();
+                }
+
+                // Play / Pause
+                let pp_rect = Rect::from_center_size(pos2(stage_rect.center().x - 24.0, btn_y), vec2(44.0, 44.0));
+                let pp_resp = ui.interact(pp_rect, ui.scope_id().with("wave_pp"), Sense::click());
+                if pp_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                ui.painter().circle_filled(
+                    pp_rect.center(),
+                    21.5,
+                    if pp_resp.hovered() {
+                        blend(accent, Color32::WHITE, 0.14)
+                    } else {
+                        accent
+                    },
+                );
+                draw_icon(
+                    ui,
+                    pp_rect.shrink(11.5),
+                    if self.is_playing {
+                        Icon::Pause
+                    } else {
+                        Icon::Play
+                    },
+                    Color32::from_rgb(10, 12, 14),
+                );
+                if pp_resp.clicked() {
+                    self.toggle_play_pause();
+                }
+
+                // Next
+                let nx_rect = Rect::from_center_size(pos2(stage_rect.center().x + 34.0, btn_y), vec2(38.0, 38.0));
+                let nx_resp = ui
+                    .interact(nx_rect, ui.scope_id().with("wave_next"), Sense::click())
+                    .on_hover_text("Следующий трек");
+                if nx_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                ui.painter().circle_filled(
+                    nx_rect.center(),
+                    18.0,
+                    if nx_resp.hovered() {
+                        PALETTE.bg_hover
+                    } else {
+                        PALETTE.bg_elevated
+                    },
+                );
+                draw_icon(ui, nx_rect.shrink(9.5), Icon::Next, PALETTE.text_primary);
+                if nx_resp.clicked() {
+                    self.next_track();
+                }
+
+                // Like
+                let lk_rect = Rect::from_center_size(pos2(stage_rect.center().x + 84.0, btn_y), vec2(38.0, 38.0));
+                let lk_resp = ui
+                    .interact(lk_rect, ui.scope_id().with("wave_like"), Sense::click())
+                    .on_hover_text("Нравится — чаще предлагать похожее");
+                if lk_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                ui.painter().circle_filled(
+                    lk_rect.center(),
+                    18.0,
+                    if lk_resp.hovered() {
+                        with_alpha(accent, 45)
+                    } else {
+                        PALETTE.bg_elevated
+                    },
+                );
+                draw_icon(
+                    ui,
+                    lk_rect.shrink(9.5),
+                    Icon::Heart {
+                        filled: track.liked,
+                    },
+                    if track.liked {
+                        accent
+                    } else {
+                        PALETTE.text_secondary
+                    },
+                );
+                if lk_resp.clicked() {
+                    self.toggle_like(track);
+                }
+            } else if self.wave_loading {
+                ui.painter().text(
+                    pos2(stage_rect.center().x, info_y + 20.0),
+                    egui::Align2::CENTER_CENTER,
+                    "Подбираю треки под твой вкус…",
+                    egui::FontId::proportional(15.0),
+                    PALETTE.text_secondary,
+                );
+            }
+        } else {
+            ui.painter().text(
+                pos2(stage_rect.center().x, info_y),
+                egui::Align2::CENTER_CENTER,
+                "Бесконечный поток под твой вкус",
+                egui::FontId::new(16.5, egui::FontFamily::Name("Semibold".into())),
+                PALETTE.text_primary,
+            );
+            let start_rect = Rect::from_center_size(
+                pos2(stage_rect.center().x, stage_rect.bottom() - 32.0),
+                vec2(220.0, 40.0),
+            );
+            let start_resp = ui.interact(
+                start_rect,
+                ui.scope_id().with("wave_start"),
+                Sense::click(),
+            );
+            if start_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            ui.painter().rect_filled(
+                start_rect,
+                20.0,
+                if start_resp.hovered() {
+                    blend(accent, Color32::WHITE, 0.14)
+                } else {
+                    accent
+                },
+            );
+            let label = if self.wave_loading {
+                "Подбираю…"
+            } else {
+                "Запустить Мою волну"
+            };
+            ui.painter().text(
+                start_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                egui::FontId::new(14.0, egui::FontFamily::Name("Semibold".into())),
+                Color32::from_rgb(10, 12, 14),
+            );
+            if start_resp.clicked() && !self.wave_loading {
+                self.start_wave(self.wave_seed_track.clone(), false);
+            }
+        }
+
+        ui.add_space(12.0);
+
+        // Taste learning stats & reset bar
+        ui.horizontal(|ui| {
+            let stats = format!(
+                "Обучение:  ❤ {}   ·   Дослушано: {}   ·   Скипов: {}   ·   Дизлайков: {}",
+                self.wave_profile.total_likes,
+                self.wave_profile.total_finishes,
+                self.wave_profile.total_skips,
+                self.wave_profile.total_dislikes
+            );
+            ui.label(RichText::new(stats).size(12.5).color(PALETTE.text_muted));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Сбросить вкус").clicked() {
+                    self.wave_profile.reset();
+                    self.save_wave_profile();
+                    self.show_toast("Профиль вкуса «Моей волны» сброшен.", false);
+                }
+                if self.wave_active && ui.button("Обновить поток").clicked() {
+                    self.request_more_wave_tracks(true);
+                }
+            });
+        });
+
+        // Upcoming tracks in wave
+        if self.wave_active && !self.queue.is_empty() {
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("ДАЛЕЕ В ВОЛНЕ")
+                    .size(11.0)
+                    .strong()
+                    .color(PALETTE.text_muted),
+            );
+            ui.add_space(4.0);
+            let start = self.queue_index.map(|i| i + 1).unwrap_or(0);
+            let upcoming: Vec<(usize, Track)> = self
+                .queue
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(8)
+                .map(|(i, t)| (i, t.clone()))
+                .collect();
+            egui::ScrollArea::vertical()
+                .id_salt("wave_upcoming")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for (q_idx, tr) in upcoming {
+                        let (row, resp) = ui.allocate_exact_size(
+                            vec2((ui.available_width() - 8.0).max(200.0), 46.0),
+                            Sense::click(),
+                        );
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            ui.painter().rect_filled(row, 8.0, PALETTE.bg_hover);
+                        }
+                        let art = Rect::from_center_size(pos2(row.left() + 26.0, row.center().y), vec2(36.0, 36.0));
+                        if let Some(key) = tr.cover_cache_key() {
+                            if let Some((tex, _)) = self.artwork.get(&key) {
+                                egui::Image::from_texture(tex)
+                                    .corner_radius(CornerRadius::same(5))
+                                    .paint_at(ui, art);
+                            } else {
+                                placeholder_art(ui, art, PALETTE.bg_elevated);
+                                if self.artwork.should_request(&key) {
+                                    requested_art.push(key);
+                                }
+                            }
+                        } else {
+                            placeholder_art(ui, art, PALETTE.bg_elevated);
+                        }
+                        ui.painter().text(
+                            pos2(art.right() + 12.0, row.center().y - 7.5),
+                            egui::Align2::LEFT_CENTER,
+                            &tr.title,
+                            egui::FontId::proportional(13.5),
+                            PALETTE.text_primary,
+                        );
+                        ui.painter().text(
+                            pos2(art.right() + 12.0, row.center().y + 9.0),
+                            egui::Align2::LEFT_CENTER,
+                            &tr.artist,
+                            egui::FontId::proportional(12.0),
+                            PALETTE.text_secondary,
+                        );
+                        ui.painter().text(
+                            pos2(row.right() - 12.0, row.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            format_duration_ms(tr.duration_ms),
+                            egui::FontId::monospace(12.0),
+                            PALETTE.text_muted,
+                        );
+                        if resp.clicked() {
+                            self.queue_index = Some(q_idx);
+                            self.play_current_queue_item();
+                        }
+                    }
+                });
         }
     }
 
@@ -3204,6 +3837,46 @@ impl SpotikApp {
 
                 ui.add_space(12.0);
 
+                // My Wave & Last.fm similarity graph
+                section_card(ui, "Моя волна и Last.fm (необязательно)", |ui| {
+                    ui.label(
+                        RichText::new(
+                            "«Моя волна» работает сразу без ключей (по твоим лайкам, истории и поиску Spotify). Бесплатный Last.fm API Key включает глубокий подбор похожих артистов и треков.",
+                        )
+                        .size(12.0)
+                        .color(PALETTE.text_secondary),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Last.fm Key:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.lastfm_api_key_input)
+                                .password(true)
+                                .hint_text("Вставь бесплатный API Key с last.fm/api")
+                                .desired_width(260.0),
+                        );
+                        if ui.button("Сохранить").clicked() {
+                            let k = self.lastfm_api_key_input.trim().to_string();
+                            match save_lastfm_key_secure(&k) {
+                                Ok(_) => self.show_toast(
+                                    if k.is_empty() {
+                                        "Ключ Last.fm удалён."
+                                    } else {
+                                        "Ключ Last.fm сохранён в Windows Credential Manager."
+                                    },
+                                    false,
+                                ),
+                                Err(e) => self.show_toast(format!("Ошибка сохранения ключа: {e}"), true),
+                            }
+                        }
+                        if ui.button("Получить ключ").clicked() {
+                            let _ = open::that("https://www.last.fm/api/account/create");
+                        }
+                    });
+                });
+
+                ui.add_space(12.0);
+
                 // Cache & Storage
                 section_card(ui, "Кэш и хранилище", |ui| {
                     let cache_label = match self.cached_cache_mb {
@@ -3329,7 +4002,7 @@ impl SpotikApp {
         let cy = bar_rect.center().y;
 
         let left_w = (full_w * 0.28).clamp(210.0, 360.0);
-        let right_w = (full_w * 0.28).clamp(240.0, 360.0);
+        let right_w = (full_w * 0.30).clamp(285.0, 380.0);
         let center_left = bar_rect.left() + left_w + 16.0;
         let center_right = bar_rect.right() - right_w - 16.0;
         let center_w = (center_right - center_left).max(260.0);
@@ -3648,7 +4321,7 @@ impl SpotikApp {
 
         // === RIGHT: Perfectly Aligned Icons + Custom Volume Slider ===
         let mut rx = bar_rect.right();
-        let vol_w = 88.0;
+        let vol_w = 80.0;
         let vol_hit = Rect::from_center_size(pos2(rx - vol_w * 0.5, cy), vec2(vol_w, 20.0));
         let vol_resp = ui.interact(
             vol_hit,
@@ -3690,8 +4363,8 @@ impl SpotikApp {
         );
         rx -= vol_w + 8.0;
 
-        let btn_sz = 30.0;
-        let btn_gap = 4.0;
+        let btn_sz = 28.0;
+        let btn_gap = 3.0;
 
         let right_buttons = [
             (
@@ -3726,6 +4399,12 @@ impl SpotikApp {
                 Icon::Lyrics,
                 self.view == AppView::Lyrics,
                 "Текст песни (L)",
+            ),
+            (
+                "player_wave",
+                Icon::Wave,
+                self.wave_active || self.view == AppView::Wave,
+                "Волна по текущему треку",
             ),
         ];
 
@@ -3784,6 +4463,10 @@ impl SpotikApp {
                         } else {
                             AppView::Lyrics
                         };
+                    }
+                    "player_wave" => {
+                        let seed = self.current_track().cloned();
+                        self.start_wave(seed, true);
                     }
                     _ => {}
                 }
@@ -3993,6 +4676,7 @@ impl SpotikApp {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for (label, target) in [
                             ("Перейти: Любимые", AppView::LikedSongs),
+                            ("Перейти: Моя волна", AppView::Wave),
                             ("Перейти: Поиск", AppView::Search),
                             ("Перейти: Локальная музыка", AppView::LocalMusic),
                             ("Перейти: Текст песни", AppView::Lyrics),
@@ -4531,6 +5215,7 @@ impl SpotikApp {
                 self.show_toast(format!("Добавлено в очередь: \"{}\"", track.title), false);
             }
             TrackAction::ToggleLike(track) => self.toggle_like(track),
+            TrackAction::StartWaveFrom(track) => self.start_wave(Some(track), true),
         }
     }
 }

@@ -24,6 +24,8 @@ pub enum Icon {
     Devices,
     SidebarToggle,
     MusicNote,
+    Wave,
+    ThumbsDown,
 }
 
 pub fn draw_icon(ui: &Ui, rect: Rect, icon: Icon, color: Color32) {
@@ -260,6 +262,34 @@ pub fn draw_icon(ui: &Ui, rect: Rect, icon: Icon, color: Color32) {
             p.rect_stroke(outer, 2.5, stroke, egui::StrokeKind::Middle);
             let split_x = outer.left() + outer.width() * 0.35;
             p.line_segment([pos2(split_x, outer.top()), pos2(split_x, outer.bottom())], stroke);
+        }
+        Icon::Wave => {
+            // Smooth triple-pulse audio wave emblem for "Моя волна"
+            let pts: Vec<egui::Pos2> = (-8..=8)
+                .map(|i| {
+                    let t = i as f32 / 8.0;
+                    let x = c.x + t * r * 0.92;
+                    let env = (1.0 - t * t).max(0.0);
+                    let y = c.y - (t * std::f32::consts::PI * 2.0).sin() * r * 0.72 * env;
+                    pos2(x, y)
+                })
+                .collect();
+            p.add(egui::Shape::line(pts, stroke));
+        }
+        Icon::ThumbsDown => {
+            let fist = Rect::from_min_max(
+                pos2(c.x - r * 0.75, c.y - r * 0.65),
+                pos2(c.x + r * 0.35, c.y + r * 0.2),
+            );
+            p.rect_stroke(fist, 2.0, stroke, egui::StrokeKind::Middle);
+            p.line_segment(
+                [pos2(c.x - r * 0.15, c.y + r * 0.2), pos2(c.x - r * 0.35, c.y + r * 0.8)],
+                stroke,
+            );
+            p.line_segment(
+                [pos2(c.x + r * 0.62, c.y - r * 0.62), pos2(c.x + r * 0.62, c.y + r * 0.22)],
+                stroke,
+            );
         }
         Icon::MusicNote => {
             p.circle_filled(pos2(c.x - r * 0.3, c.y + r * 0.45), r * 0.28, color);
