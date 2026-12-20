@@ -181,6 +181,7 @@ pub struct SpotikApp {
     update_banner_dismissed: bool,
 
     // UI state
+    show_onboarding: bool,
     view: AppView,
     sort_col: SortColumn,
     sort_asc: bool,
@@ -267,6 +268,7 @@ impl SpotikApp {
             update_downloading: false,
             update_progress: None,
             update_banner_dismissed: false,
+            show_onboarding: false,
             view: AppView::Home,
             sort_col: SortColumn::Default,
             sort_asc: true,
@@ -289,6 +291,16 @@ impl SpotikApp {
         // Auto-scan local library in background if empty and folders exist.
         if app.local_tracks.is_empty() && !app.config.local_folders.is_empty() {
             app.start_local_scan();
+        }
+
+        // Show the interactive setup wizard automatically on first launch
+        // (or until the user configures Spotify + Soloist or clicks "Не показывать снова").
+        let soloist_ready = !app.soloist_api_key_input.trim().is_empty()
+            && SoloistEngine::find_binary(&app.config.soloist_path, &app.paths.soloist_data_dir)
+                .is_some();
+        let spotify_ready = !app.config.spotify_client_id.trim().is_empty();
+        if !app.config.onboarding_dismissed && !(spotify_ready && soloist_ready) {
+            app.show_onboarding = true;
         }
 
         // Auto-start official Spotify Soloist engine if binary + API key are ready.
@@ -1844,6 +1856,9 @@ impl SpotikApp {
                     self.show_palette = true;
                     self.palette_query.clear();
                 }
+                if ui.button("Мастер настройки").clicked() {
+                    self.show_onboarding = true;
+                }
             });
         });
 
@@ -2398,7 +2413,14 @@ impl SpotikApp {
     }
 
     fn draw_settings_view(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("Настройки").size(24.0).strong());
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Настройки").size(24.0).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Открыть мастер настройки").clicked() {
+                    self.show_onboarding = true;
+                }
+            });
+        });
         ui.add_space(12.0);
 
         egui::ScrollArea::vertical()
@@ -3450,6 +3472,288 @@ impl SpotikApp {
                 });
         }
 
+        // Interactive Step-by-Step Setup Wizard (Onboarding)
+        if self.show_onboarding {
+            let screen_rect = ctx.content_rect();
+            egui::Area::new(egui::Id::unique("onboarding_backdrop"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen_rect.min)
+                .show(ctx, |ui| {
+                    ui.painter().rect_filled(
+                        screen_rect,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(6, 6, 8, 175),
+                    );
+                });
+
+            let mut close_wizard = false;
+            let mut dismiss_forever = false;
+
+            egui::Window::new("Мастер настройки Spotik")
+                .collapsible(false)
+                .resizable(false)
+                .order(egui::Order::Tooltip)
+                .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .fixed_size(vec2(560.0, 470.0))
+                .show(ctx, |ui| {
+                    let proxy_done = effective_proxy_url(&self.config.proxy_url).is_some();
+                    let spotify_done = self.spotify_api.is_some();
+                    let soloist_bin_found = SoloistEngine::find_binary(
+                        &self.config.soloist_path,
+                        &self.paths.soloist_data_dir,
+                    )
+                    .is_some();
+                    let soloist_done = self.soloist.is_some();
+
+                    ui.label(
+                        RichText::new("Пошаговое подключение за 2 минуты")
+                            .size(16.0)
+                            .strong()
+                            .color(PALETTE.text_primary),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Выполни пункты ниже — галочки загорятся зелёным автоматически.",
+                        )
+                        .size(12.0)
+                        .color(PALETTE.text_secondary),
+                    );
+                    ui.add_space(8.0);
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("onboarding_scroll")
+                        .max_height(355.0)
+                        .show(ui, |ui| {
+                            // Step 1: Proxy (optional)
+                            wizard_step(
+                                ui,
+                                "1",
+                                "Прокси (если Spotify недоступен в твоём регионе)",
+                                proxy_done,
+                                self.accent,
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            "Необязательно. Локальная музыка работает и без прокси.",
+                                        )
+                                        .size(11.5)
+                                        .color(PALETTE.text_secondary),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(&mut self.config.proxy_url)
+                                                    .desired_width(340.0)
+                                                    .hint_text("http://логин:пароль@ip:порт или socks5://..."),
+                                            )
+                                            .changed()
+                                        {
+                                            self.config_dirty = true;
+                                        }
+                                        if ui.button("Применить").clicked() {
+                                            self.apply_proxy_settings();
+                                        }
+                                    });
+                                },
+                            );
+
+                            ui.add_space(8.0);
+
+                            // Step 2: Spotify Web API
+                            wizard_step(
+                                ui,
+                                "2",
+                                "Подключить аккаунт Spotify (плейлисты, любимые, поиск)",
+                                spotify_done,
+                                self.accent,
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            "1) Создай приложение в Spotify Dashboard.\n\
+                                             2) В Settings → Redirect URIs добавь адрес ниже и нажми Save.\n\
+                                             3) Вставь Client ID и нажми «Войти через Spotify».",
+                                        )
+                                        .size(11.5)
+                                        .color(PALETTE.text_secondary),
+                                    );
+                                    ui.add_space(4.0);
+                                    let redir = redirect_uri(self.config.spotify_redirect_port);
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Открыть Spotify Dashboard").clicked() {
+                                            let _ = open::that("https://developer.spotify.com/dashboard");
+                                        }
+                                        if ui.button("Скопировать Redirect URI").clicked() {
+                                            ui.ctx().copy_text(redir.clone());
+                                            self.show_toast("Redirect URI скопирован!", false);
+                                        }
+                                    });
+                                    ui.code(&redir);
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.config.spotify_client_id,
+                                                )
+                                                .desired_width(290.0)
+                                                .hint_text("Вставь Client ID"),
+                                            )
+                                            .changed()
+                                        {
+                                            self.config_dirty = true;
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !self.spotify_connecting && !spotify_done,
+                                                egui::Button::new(
+                                                    RichText::new(if spotify_done {
+                                                        "Подключено"
+                                                    } else if self.spotify_connecting {
+                                                        "Браузер…"
+                                                    } else {
+                                                        "Войти через Spotify"
+                                                    })
+                                                    .color(Color32::BLACK)
+                                                    .strong(),
+                                                )
+                                                .fill(self.accent),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.start_spotify_login();
+                                        }
+                                    });
+                                },
+                            );
+
+                            ui.add_space(8.0);
+
+                            // Step 3: Spotify Soloist
+                            wizard_step(
+                                ui,
+                                "3",
+                                "Spotify Soloist (звук без официального Spotify, Lossless 24-bit)",
+                                soloist_done,
+                                self.accent,
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(
+                                            "1) Скачай soloist.exe (Windows x64) и создай Soloist API Key.\n\
+                                             2) Положи soloist.exe в папку данных Spotik или укажи путь ниже.\n\
+                                             3) Вставь API Key и нажми «Запустить Soloist».",
+                                        )
+                                        .size(11.5)
+                                        .color(PALETTE.text_secondary),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Открыть сайт Spotify Developers").clicked() {
+                                            let _ = open::that("https://developer.spotify.com/");
+                                        }
+                                        if ui.button("Документация Soloist").clicked() {
+                                            let _ = open::that(
+                                                "https://developer.spotify.com/documentation/soloist",
+                                            );
+                                        }
+                                        if ui.button("Открыть папку данных").clicked() {
+                                            let _ = open::that(&self.paths.soloist_data_dir);
+                                        }
+                                    });
+                                    let bin_hint = if soloist_bin_found {
+                                        "soloist.exe найден автоматически!"
+                                    } else {
+                                        "Укажи путь к soloist.exe (или положи в папку данных)"
+                                    };
+                                    ui.horizontal(|ui| {
+                                        ui.label("Путь:");
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.config.soloist_path,
+                                                )
+                                                .desired_width(370.0)
+                                                .hint_text(bin_hint),
+                                            )
+                                            .changed()
+                                        {
+                                            self.config_dirty = true;
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("Ключ:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.soloist_api_key_input)
+                                                .password(true)
+                                                .desired_width(240.0)
+                                                .hint_text("Soloist API Key"),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                !self.soloist_starting && !soloist_done,
+                                                egui::Button::new(
+                                                    RichText::new(if soloist_done {
+                                                        "Запущен"
+                                                    } else if self.soloist_starting {
+                                                        "Запуск…"
+                                                    } else {
+                                                        "Запустить Soloist"
+                                                    })
+                                                    .color(Color32::BLACK)
+                                                    .strong(),
+                                                )
+                                                .fill(self.accent),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.start_soloist();
+                                        }
+                                    });
+                                    if let Some(ref err) = self.soloist_last_error {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(err)
+                                                    .size(11.0)
+                                                    .color(PALETTE.danger),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                },
+                            );
+
+                            ui.add_space(6.0);
+                        });
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Не показывать снова").clicked() {
+                            dismiss_forever = true;
+                            close_wizard = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Готово").color(Color32::BLACK).strong(),
+                                    )
+                                    .fill(self.accent),
+                                )
+                                .clicked()
+                            {
+                                close_wizard = true;
+                            }
+                        });
+                    });
+                });
+
+            if dismiss_forever {
+                self.config.onboarding_dismissed = true;
+                self.config_dirty = true;
+            }
+            if close_wizard {
+                self.show_onboarding = false;
+            }
+        }
+
         // Animated Update Progress Overlay
         if self.update_downloading {
             let t = ctx.input(|i| i.time) as f32;
@@ -3821,6 +4125,54 @@ fn friendly_spotify_error(raw: &str) -> String {
     } else {
         raw.to_string()
     }
+}
+
+fn wizard_step(
+    ui: &mut Ui,
+    num: &str,
+    title: &str,
+    done: bool,
+    accent: Color32,
+    body: impl FnOnce(&mut Ui),
+) {
+    let border = if done {
+        with_alpha(accent, 140)
+    } else {
+        PALETTE.border_subtle
+    };
+    egui::Frame::NONE
+        .fill(PALETTE.bg_surface)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let badge_bg = if done { accent } else { PALETTE.bg_elevated };
+                let badge_fg = if done {
+                    Color32::BLACK
+                } else {
+                    PALETTE.text_secondary
+                };
+                let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                ui.painter().circle_filled(rect.center(), 10.5, badge_bg);
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    if done { "✓" } else { num },
+                    egui::FontId::proportional(12.0),
+                    badge_fg,
+                );
+                ui.label(
+                    RichText::new(title)
+                        .size(13.0)
+                        .strong()
+                        .color(if done { accent } else { PALETTE.text_primary }),
+                );
+            });
+            ui.add_space(4.0);
+            body(ui);
+        });
 }
 
 fn section_card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {

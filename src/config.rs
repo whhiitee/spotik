@@ -27,6 +27,7 @@ pub struct AppConfig {
     pub proxy_url: String,
     pub soloist_path: String,
     pub soloist_device_name: String,
+    pub onboarding_dismissed: bool,
     pub recent_track_keys: Vec<String>,
 }
 
@@ -58,6 +59,7 @@ impl Default for AppConfig {
             proxy_url: String::new(),
             soloist_path: String::new(),
             soloist_device_name: "Spotik".to_string(),
+            onboarding_dismissed: false,
             recent_track_keys: Vec::new(),
         }
     }
