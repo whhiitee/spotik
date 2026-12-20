@@ -3,17 +3,17 @@ use std::collections::HashSet;
 
 use crate::models::Track;
 
-/// Fixed 64-dimensional composite track embedding (256 bytes/track, L2-normalized).
+/// Fixed 128-dimensional composite track embedding (512 bytes/track, L2-normalized).
 /// Layout:
-/// - `[0..12]`:  Acoustic / audio features (ReccoBeats / Deezer / local heuristics)
-/// - `[12..44]`: 32-dim signed feature-hashed tag, genre, mood, era & language space
-/// - `[44..64]`: 20-dim signed feature-hashed artist & similar-artist co-occurrence space
-pub const EMBED_DIM: usize = 64;
+/// - `[0..12]`:   Acoustic / audio features (ReccoBeats / Deezer / version cues)
+/// - `[12..76]`:  64-dim signed feature-hashed tag, genre, mood, era & language space
+/// - `[76..128]`: 52-dim signed feature-hashed artist & similar-artist co-occurrence space
+pub const EMBED_DIM: usize = 128;
 const ACOUSTIC_END: usize = 12;
 const TAG_START: usize = 12;
-const TAG_DIM: usize = 32;
-const ARTIST_START: usize = 44;
-const ARTIST_DIM: usize = 20;
+const TAG_DIM: usize = 64;
+const ARTIST_START: usize = 76;
+const ARTIST_DIM: usize = 52;
 
 pub type Embedding = [f32; EMBED_DIM];
 
@@ -33,6 +33,14 @@ pub struct TrackFeatures {
     pub similar_artists: Vec<String>,
     pub popularity_hint: Option<f32>, // 0..1
     pub updated_at_unix: i64,
+    /// Negative cache tombstone: if > now, ReccoBeats had no audio features for this track.
+    pub missing_audio_until_unix: i64,
+}
+
+impl TrackFeatures {
+    pub fn has_audio(&self) -> bool {
+        self.energy.is_some() || self.tempo.is_some() || self.valence.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -185,14 +193,14 @@ impl WaveGenre {
     pub fn tag_tokens(self) -> &'static [&'static str] {
         match self {
             Self::Any => &[],
-            Self::Pop => &["pop", "synthpop", "dance pop"],
-            Self::HipHop => &["hip-hop", "hip hop", "rap", "trap", "phonk"],
-            Self::Rock => &["rock", "alternative", "post-punk", "punk"],
-            Self::Electronic => &["electronic", "house", "techno", "edm", "dnb", "ambient"],
-            Self::Indie => &["indie", "indie rock", "indie pop", "shoegaze"],
+            Self::Pop => &["pop", "synthpop", "dance pop", "electropop"],
+            Self::HipHop => &["hip-hop", "hip hop", "rap", "trap", "phonk", "drill"],
+            Self::Rock => &["rock", "alternative", "post-punk", "punk", "grunge"],
+            Self::Electronic => &["electronic", "house", "techno", "edm", "dnb", "ambient", "synthwave"],
+            Self::Indie => &["indie", "indie rock", "indie pop", "shoegaze", "dream pop"],
             Self::Jazz => &["jazz", "soul", "rnb", "funk", "blues"],
-            Self::Classical => &["classical", "piano", "orchestral", "soundtrack"],
-            Self::Metal => &["metal", "heavy metal", "metalcore", "hard rock"],
+            Self::Classical => &["classical", "piano", "orchestral", "soundtrack", "neoclassical"],
+            Self::Metal => &["metal", "heavy metal", "metalcore", "hard rock", "nu metal"],
         }
     }
 }
@@ -236,8 +244,6 @@ impl TimeOfDay {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        // Approximate local hour using chrono-free offset: Windows local time via libc-free fallback
-        // or UTC hour adjusted if needed. Use local_hour_now() helper.
         let hour = local_hour_now().unwrap_or(((secs / 3600) % 24) as u32);
         match hour {
             6..=11 => Self::Morning,
@@ -314,20 +320,33 @@ impl WaveContext {
             || self.language != WaveLanguage::Any
     }
 
-    /// Builds a target anchor embedding representing the active mood, activity, genre, language, and time of day.
-    pub fn to_anchor_embedding(self, tod: TimeOfDay) -> Option<Embedding> {
-        let mut vec = [0.0_f32; EMBED_DIM];
-        let mut active = false;
+    /// Builds a target anchor embedding ONLY when explicit filters are active (prevents
+    /// unit-normalizing a tiny TimeOfDay prior into a full-strength anchor when no filters are set).
+    /// Applies block-wise normalization matching `compute_track_embedding`.
+    pub fn to_anchor_embedding(self, _tod: TimeOfDay) -> Option<Embedding> {
+        if !self.has_filters() {
+            return None;
+        }
 
-        // 1. Acoustic targets from Mood & Activity (centered around 0 in [-1, 1] space)
-        let mut apply_acoustic = |tempo: f32, energy: f32, valence: f32, dance: f32, acoustic: f32, instr: f32, weight: f32| {
-            vec[0] += tempo * weight;
-            vec[1] += energy * weight;
-            vec[2] += valence * weight;
-            vec[3] += dance * weight;
-            vec[4] += acoustic * weight;
-            vec[5] += instr * weight;
-            active = true;
+        let mut acoustic = [0.0_f32; ACOUSTIC_END];
+        let mut tag_block = [0.0_f32; TAG_DIM];
+        let mut has_acoustic = false;
+        let mut has_tags = false;
+
+        let mut apply_acoustic = |tempo: f32,
+                                  energy: f32,
+                                  valence: f32,
+                                  dance: f32,
+                                  acoust: f32,
+                                  instr: f32,
+                                  weight: f32| {
+            acoustic[0] += tempo * weight;
+            acoustic[1] += energy * weight;
+            acoustic[2] += valence * weight;
+            acoustic[3] += dance * weight;
+            acoustic[4] += acoust * weight;
+            acoustic[5] += instr * weight;
+            has_acoustic = true;
         };
 
         match self.mood {
@@ -348,48 +367,58 @@ impl WaveContext {
             WaveActivity::Any => {}
         }
 
-        // Subtle time-of-day acoustic prior even when mood/activity are Any
-        match tod {
-            TimeOfDay::Morning => apply_acoustic(0.10, 0.15, 0.30, 0.15, 0.10, 0.0, 0.22),
-            TimeOfDay::Day => apply_acoustic(0.15, 0.25, 0.15, 0.20, 0.0, 0.0, 0.15),
-            TimeOfDay::Evening => apply_acoustic(-0.10, -0.05, 0.0, 0.05, 0.15, 0.05, 0.20),
-            TimeOfDay::Night => apply_acoustic(-0.35, -0.45, -0.15, -0.20, 0.35, 0.25, 0.30),
-        }
-
-        // 2. Tag / Genre / Language hashed targets
         for kw in self.mood.search_keywords() {
-            hash_add(&mut vec[TAG_START..TAG_START + TAG_DIM], kw, 0.7);
-            active = true;
+            hash_add(&mut tag_block, kw, 0.7);
+            has_tags = true;
         }
         for kw in self.activity.search_keywords() {
-            hash_add(&mut vec[TAG_START..TAG_START + TAG_DIM], kw, 0.7);
-            active = true;
+            hash_add(&mut tag_block, kw, 0.7);
+            has_tags = true;
         }
         for tok in self.genre.tag_tokens() {
-            hash_add(&mut vec[TAG_START..TAG_START + TAG_DIM], tok, 1.3);
-            active = true;
+            hash_add(&mut tag_block, tok, 1.3);
+            has_tags = true;
         }
         match self.language {
             WaveLanguage::Russian => {
-                hash_add(&mut vec[TAG_START..TAG_START + TAG_DIM], "lang:ru", 1.5);
-                active = true;
+                hash_add(&mut tag_block, "lang:ru", 1.5);
+                has_tags = true;
             }
             WaveLanguage::Foreign => {
-                hash_add(&mut vec[TAG_START..TAG_START + TAG_DIM], "lang:foreign", 1.2);
-                active = true;
+                hash_add(&mut tag_block, "lang:foreign", 1.2);
+                has_tags = true;
             }
             WaveLanguage::Instrumental => {
-                vec[5] += 1.2;
-                hash_add(&mut vec[TAG_START..TAG_START + TAG_DIM], "instrumental", 1.5);
-                active = true;
+                acoustic[5] += 1.2;
+                has_acoustic = true;
+                hash_add(&mut tag_block, "instrumental", 1.5);
+                has_tags = true;
             }
             WaveLanguage::Any => {}
         }
 
-        if !active {
-            return None;
+        if has_acoustic {
+            normalize_slice(&mut acoustic);
         }
-        Some(l2_normalize(vec))
+        if has_tags {
+            normalize_slice(&mut tag_block);
+        }
+
+        let (w_a, w_t) = match (has_acoustic, has_tags) {
+            (true, true) => (0.55_f32.sqrt(), 0.45_f32.sqrt()),
+            (true, false) => (1.0, 0.0),
+            (false, true) => (0.0, 1.0),
+            (false, false) => return None,
+        };
+
+        let mut out = [0.0_f32; EMBED_DIM];
+        for i in 0..ACOUSTIC_END {
+            out[i] = acoustic[i] * w_a;
+        }
+        for i in 0..TAG_DIM {
+            out[TAG_START + i] = tag_block[i] * w_t;
+        }
+        Some(l2_normalize(out))
     }
 }
 
@@ -401,11 +430,12 @@ pub fn detect_language_tag(track: &Track, features: Option<&TrackFeatures>) -> &
         return "instrumental";
     }
     let lower = format!("{} {}", track.title, track.album).to_lowercase();
-    if lower.contains("instrumental")
-        || lower.contains("инструментал")
-        || lower.contains("karaoke")
-        || lower.contains("minus")
-    {
+    let has_word = |w: &str| {
+        lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|tok| tok == w)
+    };
+    if has_word("instrumental") || has_word("инструментал") || has_word("karaoke") {
         return "instrumental";
     }
 
@@ -426,7 +456,11 @@ pub fn detect_language_tag(track: &Track, features: Option<&TrackFeatures>) -> &
 }
 
 /// Checks if a track satisfies the user's explicit language constraint.
-pub fn language_match_score(track: &Track, features: Option<&TrackFeatures>, lang: WaveLanguage) -> f32 {
+pub fn language_match_score(
+    track: &Track,
+    features: Option<&TrackFeatures>,
+    lang: WaveLanguage,
+) -> f32 {
     if lang == WaveLanguage::Any {
         return 0.0;
     }
@@ -443,6 +477,8 @@ pub fn language_match_score(track: &Track, features: Option<&TrackFeatures>, lan
         WaveLanguage::Foreign => {
             if detected == "lang:foreign" {
                 0.8
+            } else if detected == "instrumental" {
+                0.0 // Instrumentals are language-neutral
             } else {
                 -2.0
             }
@@ -459,34 +495,58 @@ pub fn language_match_score(track: &Track, features: Option<&TrackFeatures>, lan
     }
 }
 
-/// Checks if a track's tags/metadata match the explicit genre filter.
-pub fn genre_match_score(track: &Track, features: Option<&TrackFeatures>, genre: WaveGenre) -> f32 {
+/// Checks if a track's tags/metadata match the explicit genre filter using word-boundary matching
+/// (prevents false matches like "pop" inside "lollipop" or "rock" inside "rocket").
+pub fn genre_match_score(
+    track: &Track,
+    features: Option<&TrackFeatures>,
+    genre: WaveGenre,
+) -> f32 {
     if genre == WaveGenre::Any {
         return 0.0;
     }
     let tokens = genre.tag_tokens();
-    let mut haystack = format!("{} {} {}", track.title, track.artist, track.album).to_lowercase();
-    if let Some(f) = features {
+
+    if let Some(f) = features
+        && !f.tags.is_empty()
+    {
         for tag in &f.tags {
-            haystack.push(' ');
-            haystack.push_str(&tag.to_lowercase());
+            let tl = tag.trim().to_lowercase();
+            if tokens
+                .iter()
+                .any(|&tok| tl == tok || word_boundary_contains(&tl, tok))
+            {
+                return 1.1;
+            }
         }
+        return -1.1;
     }
-    if tokens.iter().any(|tok| haystack.contains(tok)) {
-        1.1
-    } else if features.map(|f| !f.tags.is_empty()).unwrap_or(false) {
-        // Track has tags and none matched the requested genre.
-        -1.2
+
+    // Fallback when no tags exist: strict word-boundary match on title/album/artist.
+    let haystack = format!("{} {} {}", track.title, track.artist, track.album).to_lowercase();
+    if tokens.iter().any(|&tok| word_boundary_contains(&haystack, tok)) {
+        0.75
     } else {
-        -0.25
+        -0.2
     }
 }
 
-/// Computes the 64-dim composite multimodal embedding for a track.
+fn word_boundary_contains(haystack: &str, needle: &str) -> bool {
+    if needle.contains(' ') || needle.contains('-') {
+        return haystack.contains(needle);
+    }
+    haystack
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| w == needle)
+}
+
+/// Computes the 128-dim composite multimodal embedding for a track.
 pub fn compute_track_embedding(track: &Track, features: Option<&TrackFeatures>) -> Embedding {
     let mut acoustic = [0.0_f32; ACOUSTIC_END];
     let mut tag_block = [0.0_f32; TAG_DIM];
     let mut artist_block = [0.0_f32; ARTIST_DIM];
+
+    let has_rich_audio = features.map(|f| f.has_audio()).unwrap_or(false);
 
     // --- 1. Acoustic block [0..12] ---
     if let Some(f) = features {
@@ -515,36 +575,38 @@ pub fn compute_track_embedding(track: &Track, features: Option<&TrackFeatures>) 
             acoustic[7] = ((db + 12.0) / 10.0).clamp(-1.0, 1.0);
         }
     }
-    // Duration normalized (typical song 3.5 min = 210s)
+    // Mild duration & era cues (kept small when rich audio is absent so they don't dominate)
+    let aux_scale = if has_rich_audio { 0.45 } else { 0.25 };
     if track.duration_ms > 0 {
         let secs = track.duration_ms as f32 / 1000.0;
-        acoustic[8] = ((secs - 210.0) / 120.0).clamp(-1.0, 1.0);
+        acoustic[8] = ((secs - 210.0) / 120.0).clamp(-1.0, 1.0) * aux_scale;
     }
-    // Era normalized (1970..2026)
     if let Some(year) = track.year {
-        acoustic[9] = (((year as f32) - 2005.0) / 20.0).clamp(-1.0, 1.0);
-    }
-    // Title/version acoustic cues (remix/live/acoustic/slowed)
-    let title_l = track.title.to_lowercase();
-    if title_l.contains("acoustic") || title_l.contains("unplugged") || title_l.contains("piano") {
-        acoustic[4] = (acoustic[4] + 0.6).clamp(-1.0, 1.0);
-        acoustic[1] = (acoustic[1] - 0.3).clamp(-1.0, 1.0);
-    }
-    if title_l.contains("remix") || title_l.contains("club") || title_l.contains("sped up") {
-        acoustic[1] = (acoustic[1] + 0.45).clamp(-1.0, 1.0);
-        acoustic[3] = (acoustic[3] + 0.45).clamp(-1.0, 1.0);
-    }
-    if title_l.contains("slowed") || title_l.contains("reverb") {
-        acoustic[0] = (acoustic[0] - 0.45).clamp(-1.0, 1.0);
-        acoustic[1] = (acoustic[1] - 0.25).clamp(-1.0, 1.0);
+        acoustic[9] = (((year as f32) - 2005.0) / 20.0).clamp(-1.0, 1.0) * aux_scale;
     }
 
-    // --- 2. Tag / Genre / Language / Era block [12..44] ---
+    let title_l = track.title.to_lowercase();
+    let mut has_version_cue = false;
+    if word_boundary_contains(&title_l, "acoustic")
+        || word_boundary_contains(&title_l, "unplugged")
+        || word_boundary_contains(&title_l, "piano")
+    {
+        acoustic[4] = (acoustic[4] + 0.6).clamp(-1.0, 1.0);
+        acoustic[1] = (acoustic[1] - 0.3).clamp(-1.0, 1.0);
+        has_version_cue = true;
+    }
+    if word_boundary_contains(&title_l, "remix") || word_boundary_contains(&title_l, "club") {
+        acoustic[1] = (acoustic[1] + 0.45).clamp(-1.0, 1.0);
+        acoustic[3] = (acoustic[3] + 0.45).clamp(-1.0, 1.0);
+        has_version_cue = true;
+    }
+
+    // --- 2. Tag / Genre / Language / Era block [12..76] ---
     let lang_tag = detect_language_tag(track, features);
     hash_add(&mut tag_block, lang_tag, 0.9);
     if let Some(year) = track.year {
         let decade = (year / 10) * 10;
-        hash_add(&mut tag_block, &format!("decade:{decade}s"), 0.6);
+        hash_add(&mut tag_block, &format!("decade:{decade}s"), 0.55);
     }
     if let Some(f) = features {
         for (idx, tag) in f.tags.iter().take(12).enumerate() {
@@ -552,19 +614,12 @@ pub fn compute_track_embedding(track: &Track, features: Option<&TrackFeatures>) 
             if norm_tag.is_empty() {
                 continue;
             }
-            // Earlier tags (from Last.fm/MusicBrainz) carry higher IDF/relevance weight.
-            let w = 1.2 / (1.0 + idx as f32 * 0.18);
+            let w = 1.25 / (1.0 + idx as f32 * 0.16);
             hash_add(&mut tag_block, &norm_tag, w);
         }
     }
-    // Meaningful title/album mood keywords
-    for token in title_l.split(|c: char| !c.is_alphanumeric()) {
-        if token.len() >= 4 {
-            hash_add(&mut tag_block, &format!("kw:{token}"), 0.25);
-        }
-    }
 
-    // --- 3. Artist & Co-occurrence block [44..64] ---
+    // --- 3. Artist & Co-occurrence block [76..128] ---
     let mut artists_seen = HashSet::new();
     for (idx, art) in split_artists(&track.artist).into_iter().enumerate() {
         if artists_seen.insert(art.clone()) {
@@ -573,30 +628,37 @@ pub fn compute_track_embedding(track: &Track, features: Option<&TrackFeatures>) 
         }
     }
     if !track.album.is_empty() && track.album != "Unknown Album" {
-        hash_add(&mut artist_block, &format!("alb:{}", track.album.to_lowercase()), 0.45);
+        hash_add(
+            &mut artist_block,
+            &format!("alb:{}", track.album.to_lowercase()),
+            0.40,
+        );
     }
     if let Some(f) = features {
-        for (idx, sim_art) in f.similar_artists.iter().take(8).enumerate() {
+        for (idx, sim_art) in f.similar_artists.iter().take(10).enumerate() {
             let norm = sim_art.trim().to_lowercase();
             if !norm.is_empty() && artists_seen.insert(norm.clone()) {
-                let w = 0.55 / (1.0 + idx as f32 * 0.2);
+                let w = 0.55 / (1.0 + idx as f32 * 0.18);
                 hash_add(&mut artist_block, &format!("art:{norm}"), w);
             }
         }
     }
 
     // --- Block-wise L2 normalize & weighted fusion ---
-    normalize_slice(&mut acoustic);
+    // Only unit-normalize acoustic block when rich audio or explicit version cues exist,
+    // preventing bare duration+year from inflating to 20% of the entire embedding.
+    if has_rich_audio || has_version_cue {
+        normalize_slice(&mut acoustic);
+    }
     normalize_slice(&mut tag_block);
     normalize_slice(&mut artist_block);
 
-    let has_rich_audio = features
-        .map(|f| f.energy.is_some() || f.tempo.is_some())
-        .unwrap_or(false);
     let (w_a, w_t, w_c) = if has_rich_audio {
-        (0.40_f32.sqrt(), 0.35_f32.sqrt(), 0.25_f32.sqrt())
+        (0.44_f32.sqrt(), 0.30_f32.sqrt(), 0.26_f32.sqrt())
+    } else if has_version_cue {
+        (0.18_f32.sqrt(), 0.42_f32.sqrt(), 0.40_f32.sqrt())
     } else {
-        (0.20_f32.sqrt(), 0.42_f32.sqrt(), 0.38_f32.sqrt())
+        (0.08_f32.sqrt(), 0.44_f32.sqrt(), 0.48_f32.sqrt())
     };
 
     let mut out = [0.0_f32; EMBED_DIM];
@@ -613,7 +675,7 @@ pub fn compute_track_embedding(track: &Track, features: Option<&TrackFeatures>) 
 }
 
 #[inline]
-pub fn dot64(a: &Embedding, b: &Embedding) -> f32 {
+pub fn dot_embed(a: &Embedding, b: &Embedding) -> f32 {
     let mut sum = 0.0_f32;
     for i in 0..EMBED_DIM {
         sum += a[i] * b[i];
@@ -621,9 +683,16 @@ pub fn dot64(a: &Embedding, b: &Embedding) -> f32 {
     sum
 }
 
+/// Alias kept for unit tests.
+#[cfg(test)]
+#[inline]
+pub fn dot64(a: &Embedding, b: &Embedding) -> f32 {
+    dot_embed(a, b)
+}
+
 #[inline]
 pub fn l2_norm(v: &Embedding) -> f32 {
-    dot64(v, v).sqrt()
+    dot_embed(v, v).sqrt()
 }
 
 pub fn l2_normalize(mut v: Embedding) -> Embedding {
@@ -661,16 +730,25 @@ fn normalize_slice(slice: &mut [f32]) {
     }
 }
 
-/// Signed Weinberger feature hashing: preserves inner products in expectation with zero vocabulary state.
+/// Signed Weinberger feature hashing with SplitMix64 finalizer (strong avalanche, low collisions).
 fn hash_add(slice: &mut [f32], token: &str, weight: f32) {
-    let h1 = fnv1a_64(token.as_bytes(), 0xcbf2_9ce4_8422_2325);
-    let h2 = fnv1a_64(token.as_bytes(), 0x8422_2325_cbf2_9ce4);
+    let h1 = splitmix64(fnv1a_64(token.as_bytes(), 0xcbf2_9ce4_8422_2325));
+    let h2 = splitmix64(h1 ^ 0x9e37_79b9_7f4a_7c15);
     let idx = (h1 as usize) % slice.len();
-    let sign = if (h2 & 1) == 0 { 1.0_f32 } else { -1.0_f32 };
+    let sign = if (h2 >> 63) == 0 { 1.0_f32 } else { -1.0_f32 };
     slice[idx] += sign * weight;
 }
 
-fn fnv1a_64(bytes: &[u8], seed: u64) -> u64 {
+#[inline]
+pub fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+pub fn fnv1a_64(bytes: &[u8], seed: u64) -> u64 {
     let mut h = seed;
     for &b in bytes {
         h ^= b as u64;
@@ -682,13 +760,20 @@ fn fnv1a_64(bytes: &[u8], seed: u64) -> u64 {
 pub fn split_artists(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let lower = raw.to_lowercase();
-    for part in lower
+    let normalized = lower
+        .replace("(feat.", ",")
+        .replace("[feat.", ",")
+        .replace("(ft.", ",")
+        .replace("[ft.", ",")
+        .replace(" featuring ", ",")
         .replace(" feat. ", ",")
+        .replace(" feat ", ",")
         .replace(" ft. ", ",")
+        .replace(" ft ", ",")
         .replace(" & ", ",")
-        .split(',')
-    {
-        let trimmed = part.trim();
+        .replace(" x ", ",");
+    for part in normalized.split(',') {
+        let trimmed = part.trim().trim_matches(|c| c == '(' || c == ')' || c == '[' || c == ']').trim();
         if !trimmed.is_empty() && !out.iter().any(|s| s == trimmed) {
             out.push(trimmed.to_string());
         }
@@ -698,4 +783,38 @@ pub fn split_artists(raw: &str) -> Vec<String> {
 
 pub fn primary_artist(raw: &str) -> Option<String> {
     split_artists(raw).into_iter().next()
+}
+
+/// Canonicalizes a track title for deduplication & matching (strips remaster/deluxe/feat parentheticals).
+pub fn canonical_title(title: &str) -> String {
+    let lower = title.to_lowercase();
+    let base = lower
+        .split(['(', '[', '-'])
+        .next()
+        .unwrap_or(&lower)
+        .trim();
+    base.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Detects low-quality / unintended variants (karaoke, tribute, slowed+reverb, sped up, 8D, ringtone).
+pub fn is_junk_variant(title: &str, artist: &str) -> bool {
+    let tl = title.to_lowercase();
+    let al = artist.to_lowercase();
+    const JUNK_PHRASES: &[&str] = &[
+        "karaoke",
+        "tribute",
+        "sped up",
+        "speed up",
+        "slowed",
+        "8d audio",
+        "ringtone",
+        "lullaby version",
+        "made famous by",
+        "originally performed by",
+        "backing track",
+        "nightcore",
+    ];
+    JUNK_PHRASES
+        .iter()
+        .any(|p| tl.contains(p) || al.contains(p))
 }

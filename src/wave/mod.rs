@@ -1,5 +1,7 @@
 pub mod candidates;
 pub mod embedding;
+#[cfg(test)]
+mod eval;
 pub mod profile;
 pub mod rerank;
 
@@ -113,18 +115,18 @@ mod tests {
     }
 
     #[test]
-    fn linucb_adapts_online_with_sherman_morrison() {
+    fn linucb_adapts_online_with_prior_leaking_ridge() {
         let mut bandit = LinUcbRanker::default();
-        let x: [f32; BANDIT_DIM] = [0.8, 0.7, 0.0, 0.9, 0.2, 0.5, 0.0, 1.0, 0.0, 0.2];
+        let x: [f32; BANDIT_DIM] = [0.8, 0.7, 0.9, 0.2, 0.5, 0.2, 0.4, 0.1];
         let (before, ucb_before) = bandit.score(&x, 0.3);
         for _ in 0..8 {
             bandit.update(&x, 1.0);
         }
         let (after, ucb_after) = bandit.score(&x, 0.3);
-        assert!(after > before, "positive rewards should increase mean score");
+        assert!(after > before, "positive rewards should increase mean score: before={before}, after={after}");
         assert!(
             ucb_after < ucb_before,
-            "repeated observations should reduce uncertainty bonus"
+            "repeated observations should reduce uncertainty bonus: before={ucb_before}, after={ucb_after}"
         );
     }
 
@@ -150,6 +152,7 @@ mod tests {
             WaveMode::Balanced,
             WaveContext::default(),
             TimeOfDay::Evening,
+            1_700_000_000,
         );
         let diversified = diversify_and_order(scored, 5, &[], WaveMode::Balanced);
         assert_eq!(diversified.len(), 5);
@@ -159,7 +162,6 @@ mod tests {
                 "consecutive tracks should not repeat the same artist"
             );
         }
-        // Verify bucket labels exist
         assert!(!NoveltyBucket::WildcardDiscovery.label_ru().is_empty());
     }
 
@@ -187,8 +189,8 @@ mod tests {
         };
 
         let liked_anchor = LikedAnchor {
+            key: liked.key(),
             title: liked.title.clone(),
-            artist: liked.artist.clone(),
             embedding: compute_track_embedding(&liked, Some(&f_synth)),
         };
 
@@ -210,6 +212,7 @@ mod tests {
             WaveMode::Discovery,
             WaveContext::default(),
             TimeOfDay::Night,
+            1_700_000_000,
         );
         assert_eq!(scored[0].track.title, "A Real Hero");
         assert!(

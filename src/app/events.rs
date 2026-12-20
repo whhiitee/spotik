@@ -609,27 +609,58 @@ impl SpotikApp {
                     }
                 }
                 AppEvent::WaveBatchLoaded {
+                    seq,
                     batch,
                     replace_and_play,
                 } => {
+                    // Ignore stale or superseded wave responses (prevents hijacking playlist playback).
+                    if seq != self.wave_seq || !self.wave_active {
+                        return;
+                    }
                     self.wave_loading = false;
                     if !batch.source_label.is_empty() {
                         self.wave_source_label = batch.source_label;
                     }
+                    for sid in batch.used_seed_ids {
+                        self.wave_profile.recent_seed_ids.retain(|s| s != &sid);
+                        self.wave_profile.recent_seed_ids.push_back(sid);
+                        while self.wave_profile.recent_seed_ids.len() > 15 {
+                            self.wave_profile.recent_seed_ids.pop_front();
+                        }
+                    }
+
                     if batch.tracks.is_empty() {
-                        self.show_toast(
-                            "Не удалось подобрать треки для волны. Попробуй войти в Spotify или сменить фильтры.",
-                            true,
-                        );
+                        self.wave_empty_backoff_until =
+                            Some(Instant::now() + Duration::from_secs(20));
+                        if replace_and_play {
+                            self.show_toast(
+                                "Не удалось подобрать треки для волны. Попробуй сменить фильтры или проверить Spotify.",
+                                true,
+                            );
+                        }
                     } else if replace_and_play {
+                        self.wave_empty_backoff_until = None;
                         self.wave_meta = batch.meta_by_key;
                         self.queue = batch.tracks;
                         self.queue_index = Some(0);
                         self.current_track_is_organic = false;
                         self.play_current_queue_item();
                     } else {
+                        self.wave_empty_backoff_until = None;
                         self.wave_meta.extend(batch.meta_by_key);
                         self.queue.extend(batch.tracks);
+
+                        // Trim old played queue history (>30 tracks behind current) to bound memory.
+                        if let Some(idx) = self.queue_index
+                            && idx > 30
+                        {
+                            let drop_n = idx - 30;
+                            self.queue.drain(..drop_n);
+                            self.queue_index = Some(idx - drop_n);
+                            let live_keys: HashSet<String> =
+                                self.queue.iter().map(|t| t.key()).collect();
+                            self.wave_meta.retain(|k, _| live_keys.contains(k));
+                        }
                     }
                 }
                 AppEvent::LikeToggleFailed {

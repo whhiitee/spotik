@@ -28,6 +28,7 @@ pub struct SpotifyApiClient {
     http: reqwest::Client,
     client_id: String,
     tokens: Arc<Mutex<StoredTokens>>,
+    concurrency: Arc<tokio::sync::Semaphore>,
 }
 
 impl SpotifyApiClient {
@@ -36,6 +37,7 @@ impl SpotifyApiClient {
             http,
             client_id,
             tokens: Arc::new(Mutex::new(tokens)),
+            concurrency: Arc::new(tokio::sync::Semaphore::new(6)),
         }
     }
 
@@ -60,6 +62,12 @@ impl SpotifyApiClient {
         } else {
             format!("{API_BASE}{path}")
         };
+
+        let _permit = self
+            .concurrency
+            .acquire()
+            .await
+            .map_err(|_| anyhow::anyhow!("Spotify API semaphore closed"))?;
 
         let mut force_refresh = false;
         let mut refreshed_on_401 = false;
@@ -290,6 +298,23 @@ impl SpotifyApiClient {
             next_url = page["next"].as_str().map(String::from);
         }
         Ok((cover_url, out))
+    }
+
+    /// Track-only search (`type=track`) avoiding wasted album/artist/playlist payload parsing.
+    pub async fn search_tracks(&self, query: &str, limit: usize) -> Result<Vec<Track>> {
+        let encoded = urlencoding_simple(query);
+        let lim = limit.clamp(1, 10);
+        let path = format!("/search?q={encoded}&type=track&limit={lim}");
+        let v = self.request(Method::GET, &path, None).await?;
+        let mut out = Vec::new();
+        if let Some(items) = v["tracks"]["items"].as_array() {
+            for item in items {
+                if let Some(t) = parse_track(item) {
+                    out.push(t);
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub async fn search(&self, query: &str) -> Result<SearchResults> {

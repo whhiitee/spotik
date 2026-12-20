@@ -85,6 +85,7 @@ enum AppEvent {
         message: String,
     },
     WaveBatchLoaded {
+        seq: u64,
         batch: WaveBatch,
         replace_and_play: bool,
     },
@@ -196,9 +197,11 @@ pub struct SpotikApp {
     liked_filter: String,
     local_liked_keys: HashSet<String>,
 
-    // My Wave ("Моя волна" v2 — ARGUS/Sona/Yambda hybrid + GPU visualization)
+    // My Wave ("Моя волна" v3 — ARGUS/Sona/SASRec/Yambda hybrid + GPU visualization)
     wave_active: bool,
     wave_loading: bool,
+    wave_seq: u64,
+    wave_empty_backoff_until: Option<Instant>,
     wave_profile: WaveProfile,
     wave_seed_track: Option<Track>,
     wave_source_label: String,
@@ -331,6 +334,8 @@ impl SpotikApp {
             local_liked_keys,
             wave_active: false,
             wave_loading: false,
+            wave_seq: 0,
+            wave_empty_backoff_until: None,
             wave_profile,
             wave_seed_track: None,
             wave_source_label: String::new(),

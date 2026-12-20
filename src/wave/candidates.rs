@@ -3,13 +3,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::models::{Track, TrackSource};
 use crate::spotify::api::SpotifyApiClient;
 use crate::wave::embedding::{
     TimeOfDay, TrackFeatures, WaveActivity, WaveContext, WaveGenre, WaveLanguage, WaveMood,
-    compute_track_embedding, primary_artist, split_artists,
+    canonical_title, compute_track_embedding, dot_embed, is_junk_variant, l2_norm, primary_artist,
+    split_artists,
 };
 use crate::wave::profile::{
     BANDIT_DIM, NoveltyBucket, WaveMode, WaveProfile, jitter_seed, now_unix, pseudo_jitter,
@@ -19,7 +22,11 @@ use crate::wave::rerank::{LikedAnchor, diversify_and_order, score_candidates};
 const LASTFM_API_BASE: &str = "https://ws.audioscrobbler.com/2.0/";
 const DEEZER_API_BASE: &str = "https://api.deezer.com";
 const RECCOBEATS_API_BASE: &str = "https://api.reccobeats.com/v1";
-const MAX_CACHED_FEATURES: usize = 2500;
+const MAX_CACHED_FEATURES: usize = 3000;
+const NEGATIVE_AUDIO_TTL_SECS: i64 = 7 * 24 * 3600;
+const DEEZER_ARTIST_TTL_SECS: i64 = 7 * 24 * 3600;
+const GRAPH_CACHE_TTL_SECS: i64 = 24 * 3600;
+const CIRCUIT_OPEN_SECS: i64 = 180;
 
 /// Metadata attached to each recommended track for UI explanation & online bandit feedback.
 #[derive(Debug, Clone)]
@@ -34,48 +41,124 @@ pub struct WaveTrackMeta {
 pub struct WaveBatch {
     pub tracks: Vec<Track>,
     pub meta_by_key: HashMap<String, WaveTrackMeta>,
+    pub used_seed_ids: Vec<String>,
     pub source_label: String,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct FeatureCacheDisk {
+/// Lightweight lock-free per-provider circuit breaker (trips for 3 min after 2 consecutive failures).
+struct CircuitBreaker {
+    failures: AtomicU32,
+    open_until_unix: AtomicI64,
+}
+
+impl CircuitBreaker {
+    const fn new() -> Self {
+        Self {
+            failures: AtomicU32::new(0),
+            open_until_unix: AtomicI64::new(0),
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        now_unix() < self.open_until_unix.load(Ordering::Relaxed)
+    }
+
+    fn record_success(&self) {
+        self.failures.store(0, Ordering::Relaxed);
+        self.open_until_unix.store(0, Ordering::Relaxed);
+    }
+
+    fn record_failure(&self) {
+        let f = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if f >= 2 {
+            self.open_until_unix
+                .store(now_unix() + CIRCUIT_OPEN_SECS, Ordering::Relaxed);
+            self.failures.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+static CB_RECCOBEATS: CircuitBreaker = CircuitBreaker::new();
+static CB_DEEZER: CircuitBreaker = CircuitBreaker::new();
+static CB_LASTFM: CircuitBreaker = CircuitBreaker::new();
+
+type TrackPair = (String, String);
+type DeezerGraphEntry = (Vec<TrackPair>, Vec<String>, i64);
+type LastfmGraphEntry = (Vec<TrackPair>, i64);
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct WaveDiskCache {
     entries: HashMap<String, TrackFeatures>,
+    deezer_artist_ids: HashMap<String, (u64, i64)>,
+    /// artist_id -> (radio (artist, title) pairs, related artist names, updated_at_unix)
+    deezer_graphs: HashMap<u64, DeezerGraphEntry>,
+    /// anchor_key -> ((artist, title) pairs, updated_at_unix)
+    lastfm_graphs: HashMap<String, LastfmGraphEntry>,
 }
 
-pub fn load_feature_cache(path: &Path) -> HashMap<String, TrackFeatures> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return HashMap::new();
-    };
-    serde_json::from_str::<FeatureCacheDisk>(&raw)
-        .map(|d| d.entries)
-        .unwrap_or_default()
+static MEM_CACHE: OnceLock<Mutex<Option<WaveDiskCache>>> = OnceLock::new();
+
+fn load_wave_cache(path: &Path) -> WaveDiskCache {
+    let lock = MEM_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        if let Some(ref cached) = *guard {
+            return cached.clone();
+        }
+        let loaded = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<WaveDiskCache>(&raw).ok())
+            .unwrap_or_default();
+        *guard = Some(loaded.clone());
+        return loaded;
+    }
+    WaveDiskCache::default()
 }
 
-pub fn save_feature_cache(path: &Path, map: &HashMap<String, TrackFeatures>) {
-    let mut entries = map.clone();
-    if entries.len() > MAX_CACHED_FEATURES {
-        let mut keys_by_age: Vec<(String, i64)> = entries
+fn save_wave_cache(path: &Path, mut cache: WaveDiskCache) {
+    if cache.entries.len() > MAX_CACHED_FEATURES {
+        let mut keys_by_age: Vec<(String, i64)> = cache
+            .entries
             .iter()
             .map(|(k, v)| (k.clone(), v.updated_at_unix))
             .collect();
         keys_by_age.sort_by_key(|(_, ts)| *ts);
-        let drop_n = entries.len() - MAX_CACHED_FEATURES;
+        let drop_n = cache.entries.len() - MAX_CACHED_FEATURES;
         for (k, _) in keys_by_age.into_iter().take(drop_n) {
-            entries.remove(&k);
+            cache.entries.remove(&k);
         }
     }
-    let disk = FeatureCacheDisk { entries };
-    if let Ok(raw) = serde_json::to_string(&disk) {
+    if cache.deezer_graphs.len() > 300 {
+        let now = now_unix();
+        cache
+            .deezer_graphs
+            .retain(|_, (_, _, ts)| now.saturating_sub(*ts) < GRAPH_CACHE_TTL_SECS);
+    }
+    if cache.lastfm_graphs.len() > 300 {
+        let now = now_unix();
+        cache
+            .lastfm_graphs
+            .retain(|_, (_, ts)| now.saturating_sub(*ts) < GRAPH_CACHE_TTL_SECS);
+    }
+
+    let lock = MEM_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(cache.clone());
+    }
+
+    if let Ok(raw) = serde_json::to_string(&cache) {
         let _ = crate::config::write_atomic(path, raw.as_bytes());
     }
 }
 
-/// Full hybrid recommendation pipeline:
-/// 1. Multi-source parallel candidate retrieval (Last.fm + Deezer Artist Radio + Context Spotify Search + Library)
-/// 2. Opportunistic batch audio-feature enrichment via ReccoBeats (zero API key, disk-cached)
-/// 3. Dual-Horizon + LinUCB + Thompson Sampling + Context Anchor scoring
-/// 4. Fast Greedy MAP DPP + MMR diversity reranking & smooth transition ordering
-/// 5. Background cover-art prefetching for instant UI presentation
+/// Full hybrid recommendation pipeline v0.14.0:
+/// 1. Intelligent session-, cluster-, and context-aware seed selection from the full liked library
+/// 2. Parallel multi-source retrieval (ReccoBeats Neural Recs + Deezer Related/Radio + Last.fm + Context)
+///    with in-memory/disk TTL caches & per-provider circuit breakers
+/// 3. Strict exact-track resolution (`type=track`, token-overlap verification, junk/karaoke filtering)
+/// 4. Deduplicated audio-feature enrichment with 7-day negative caching
+/// 5. Prior-Leaking Ridge LinUCB + Target-Aware Sequential Attention + Liked-NN + Transition Graph scoring
+/// 6. Mathematically PSD Fast Greedy MAP DPP + smooth transition ordering + async cover prefetch
 #[allow(clippy::too_many_arguments)]
 pub async fn fetch_wave_batch(
     api: Option<SpotifyApiClient>,
@@ -94,13 +177,14 @@ pub async fn fetch_wave_batch(
     target_count: usize,
 ) -> WaveBatch {
     let tod = TimeOfDay::current();
+    let now = now_unix();
     let cache_path_load = feature_cache_path.clone();
-    let mut features_map = tokio::task::spawn_blocking(move || load_feature_cache(&cache_path_load))
+    let mut disk_cache = tokio::task::spawn_blocking(move || load_wave_cache(&cache_path_load))
         .await
         .unwrap_or_default();
 
-    // Bootstrap cold-start taste centroids from the user's library if needed.
-    profile.bootstrap_from_library(&liked_tracks, &recent_tracks, &features_map);
+    // Refresh long-term spherical k-means centroids from library when empty or library grew.
+    profile.bootstrap_from_library(&liked_tracks, &recent_tracks, &disk_cache.entries);
 
     let mut known_keys: HashSet<String> = liked_tracks.iter().map(|t| t.key()).collect();
     let mut known_artists: HashSet<String> = HashSet::new();
@@ -115,50 +199,54 @@ pub async fn fetch_wave_batch(
         }
     }
 
-    let seed_artists =
-        profile.pick_seed_artists(&liked_tracks, &recent_tracks, seed_track.as_ref(), 6);
-
-    // Pick up to 5 liked Spotify Track IDs as direct neural seeds for ReccoBeats,
-    // and up to 5 disliked Spotify Track IDs as negativeSeeds.
-    let liked_seed_ids = pick_liked_spotify_seeds(&liked_tracks, seed_track.as_ref(), 5);
+    // Intelligent seed selection anchored on active session mood, taste clusters & context!
+    let (liked_seed_ids, deezer_seed_artists) = pick_intelligent_seeds(
+        &liked_tracks,
+        &recent_tracks,
+        seed_track.as_ref(),
+        &profile,
+        &disk_cache.entries,
+        context,
+        tod,
+    );
     let negative_seed_ids: Vec<String> = profile
         .disliked_keys
         .iter()
         .filter_map(|k| k.strip_prefix("spotify:track:").map(String::from))
         .take(5)
         .collect();
+    let seed_artists =
+        profile.pick_seed_artists(&liked_tracks, &recent_tracks, seed_track.as_ref(), 6);
 
-    // Pick 3 distinct artists directly from the user's liked tracks for Deezer Related + Radio.
-    let deezer_seed_artists = pick_liked_artists(&liked_tracks, seed_track.as_ref(), &seed_artists, 3);
-
-    // Enrich up to 24 uncached liked tracks with audio features so nearest-neighbor matching works accurately.
+    // Enrich up to 20 uncached liked tracks (skipping 7-day negative tombstones).
     let uncached_liked: Vec<(String, String)> = liked_tracks
         .iter()
-        .take(60)
+        .take(80)
         .filter_map(|t| {
             let TrackSource::Spotify { id, .. } = &t.source else {
                 return None;
             };
             let k = t.key();
-            if features_map.contains_key(&k) {
-                None
-            } else {
-                Some((id.clone(), k))
+            if let Some(f) = disk_cache.entries.get(&k)
+                && (f.has_audio() || f.missing_audio_until_unix > now)
+            {
+                return None;
             }
+            Some((id.clone(), k))
         })
-        .take(24)
+        .take(20)
         .collect();
 
     let mut candidates: Vec<Track> = Vec::new();
     let mut used_lastfm = false;
     let mut used_deezer = false;
     let mut used_reccobeats = false;
-    let mut features_dirty = false;
+    let mut cache_dirty = false;
 
     if let Some(api_client) = api {
-        // Run all similarity sources + liked-track feature enrichment in parallel!
+        // Stage 1: Parallel external graph retrieval + liked feature enrichment (with circuit breakers).
         let recco_rec_fut = async {
-            if !liked_seed_ids.is_empty() {
+            if !liked_seed_ids.is_empty() && !CB_RECCOBEATS.is_open() {
                 fetch_reccobeats_recommendations(&http, &liked_seed_ids, &negative_seed_ids, context)
                     .await
             } else {
@@ -167,123 +255,193 @@ pub async fn fetch_wave_batch(
         };
 
         let liked_feat_fut = async {
-            if !uncached_liked.is_empty() {
+            if !uncached_liked.is_empty() && !CB_RECCOBEATS.is_open() {
                 fetch_reccobeats_audio_features(&http, &uncached_liked).await
             } else {
-                Vec::new()
+                HashMap::new()
             }
         };
 
+        let lfm_cache_snapshot = disk_cache.lastfm_graphs.clone();
         let lfm_fut = async {
             if let Some(ref key) = lastfm_key
                 && !key.trim().is_empty()
+                && !CB_LASTFM.is_open()
             {
-                fetch_lastfm_queries(
+                fetch_lastfm_pairs(
                     &http,
                     key.trim(),
                     seed_track.as_ref(),
                     &seed_artists,
                     &liked_tracks,
+                    &lfm_cache_snapshot,
+                    now,
                 )
                 .await
             } else {
-                Vec::new()
+                (Vec::new(), None)
             }
         };
 
+        let dz_ids_snap = disk_cache.deezer_artist_ids.clone();
+        let dz_graphs_snap = disk_cache.deezer_graphs.clone();
         let deezer_fut = async {
-            let futs = deezer_seed_artists
-                .iter()
-                .map(|art| fetch_deezer_similar_queries(&http, art));
-            let mut merged = Vec::new();
-            for list in futures_util::future::join_all(futs).await {
-                merged.extend(list);
+            if CB_DEEZER.is_open() {
+                return Vec::new();
             }
-            merged
+            let futs = deezer_seed_artists.iter().map(|art| {
+                fetch_deezer_similar(&http, art, &dz_ids_snap, &dz_graphs_snap, now)
+            });
+            futures_util::future::join_all(futs).await
         };
 
-        let (recco_recs, liked_feats, lfm_queries, deezer_queries) =
+        let (recco_recs, liked_feats, (lfm_pairs, lfm_new_entry), dz_results) =
             tokio::join!(recco_rec_fut, liked_feat_fut, lfm_fut, deezer_fut);
 
-        if !liked_feats.is_empty() {
-            used_reccobeats = true;
-            features_dirty = true;
-            for (k, feat) in liked_feats {
-                features_map.insert(k, feat);
+        // Merge liked audio features + write negative tombstones for unknown IDs.
+        if !uncached_liked.is_empty() && !CB_RECCOBEATS.is_open() {
+            if !liked_feats.is_empty() {
+                used_reccobeats = true;
             }
-        }
-
-        // 1. Resolve ReccoBeats neural recommendations directly to exact Spotify tracks (with covers!).
-        let mut fallback_queries: Vec<String> = Vec::new();
-        if !recco_recs.is_empty() {
-            used_reccobeats = true;
-            let resolve_futs = recco_recs.into_iter().take(12).map(|rec| {
-                let api = api_client.clone();
-                async move {
-                    if let Some(ref sid) = rec.spotify_id
-                        && let Ok(Some(tr)) = api.get_track(sid).await
-                    {
-                        return (Some(tr), None);
+            for (_, key) in &uncached_liked {
+                if let Some(feat) = liked_feats.get(key) {
+                    disk_cache.entries.insert(key.clone(), feat.clone());
+                    cache_dirty = true;
+                } else {
+                    let entry = disk_cache.entries.entry(key.clone()).or_default();
+                    if !entry.has_audio() {
+                        entry.missing_audio_until_unix = now + NEGATIVE_AUDIO_TTL_SECS;
+                        entry.updated_at_unix = now;
+                        cache_dirty = true;
                     }
-                    (None, Some(format!("{} {}", rec.artist, rec.title)))
-                }
-            });
-            for (tr_opt, q_opt) in futures_util::future::join_all(resolve_futs).await {
-                if let Some(tr) = tr_opt {
-                    candidates.push(tr);
-                } else if let Some(q) = q_opt {
-                    fallback_queries.push(q);
                 }
             }
         }
 
-        // 2. Resolve similar tracks/artists from Deezer Related+Radio, Last.fm, and context queries.
-        let mut search_queries: Vec<String> = Vec::new();
-        let mut q_seen: HashSet<String> = HashSet::new();
+        if let Some((k, pairs)) = lfm_new_entry {
+            disk_cache.lastfm_graphs.insert(k, (pairs, now));
+            cache_dirty = true;
+        }
 
-        for q in fallback_queries.into_iter().take(4) {
-            if q_seen.insert(q.to_lowercase()) {
-                search_queries.push(q);
+        let mut exact_pairs: Vec<(String, String)> = Vec::new();
+        let mut broad_queries: Vec<String> = Vec::new();
+        let mut pair_seen: HashSet<String> = HashSet::new();
+        let mut broad_seen: HashSet<String> = HashSet::new();
+
+        for dz in dz_results {
+            if let Some((art_l, id)) = dz.new_artist_id {
+                disk_cache.deezer_artist_ids.insert(art_l, (id, now));
+                cache_dirty = true;
+            }
+            if let Some((id, radio, rel)) = dz.new_graph {
+                disk_cache.deezer_graphs.insert(id, (radio, rel, now));
+                cache_dirty = true;
+            }
+            if !dz.radio_pairs.is_empty() || !dz.related_artists.is_empty() {
+                used_deezer = true;
+            }
+            for (art, title) in dz.radio_pairs.into_iter().take(3) {
+                let k = format!("{}::{}", art.to_lowercase(), canonical_title(&title));
+                if pair_seen.insert(k) {
+                    exact_pairs.push((art, title));
+                }
+            }
+            for rel_art in dz.related_artists.into_iter().take(2) {
+                if broad_seen.insert(rel_art.to_lowercase()) {
+                    broad_queries.push(rel_art);
+                }
             }
         }
-        if !lfm_queries.is_empty() {
+
+        if !lfm_pairs.is_empty() {
             used_lastfm = true;
-            for q in lfm_queries.into_iter().take(4) {
-                if q_seen.insert(q.to_lowercase()) {
-                    search_queries.push(q);
-                }
-            }
-        }
-        if !deezer_queries.is_empty() {
-            used_deezer = true;
-            for q in deezer_queries.into_iter().take(6) {
-                if q_seen.insert(q.to_lowercase()) {
-                    search_queries.push(q);
+            for (art, title) in lfm_pairs.into_iter().take(4) {
+                let k = format!("{}::{}", art.to_lowercase(), canonical_title(&title));
+                if pair_seen.insert(k) {
+                    exact_pairs.push((art, title));
                 }
             }
         }
 
         for cq in build_context_queries(context, &seed_artists, seed_track.as_ref()) {
-            if q_seen.insert(cq.to_lowercase()) {
-                search_queries.push(cq);
+            if broad_seen.insert(cq.to_lowercase()) {
+                broad_queries.push(cq);
             }
         }
-
-        // Only add raw artist-name fallback if similarity graphs returned very few queries.
-        if search_queries.len() < 4 {
+        if exact_pairs.is_empty() && broad_queries.len() < 3 {
             for a in seed_artists.iter().take(3) {
-                if q_seen.insert(a.to_lowercase()) {
-                    search_queries.push(a.clone());
+                if broad_seen.insert(a.to_lowercase()) {
+                    broad_queries.push(a.clone());
                 }
             }
         }
 
-        let futs = search_queries.into_iter().take(10).map(|q| {
+        // Filter ReccoBeats recs against exclude_keys/disliked_keys BEFORE .take(12)!
+        let filtered_recco: Vec<ReccoRec> = recco_recs
+            .into_iter()
+            .filter(|rec| {
+                if let Some(ref sid) = rec.spotify_id {
+                    let uri = format!("spotify:track:{sid}");
+                    if exclude_keys.contains(&uri) || profile.disliked_keys.contains(&uri) {
+                        return false;
+                    }
+                }
+                !is_junk_variant(&rec.title, &rec.artist)
+            })
+            .take(12)
+            .collect();
+        if !filtered_recco.is_empty() {
+            used_reccobeats = true;
+        }
+
+        // Stage 2 (Collapsed!): Resolve ReccoBeats IDs, exact (artist, title) pairs, and broad queries IN PARALLEL!
+        let recco_resolve_fut = futures_util::future::join_all(filtered_recco.into_iter().map(|rec| {
             let api = api_client.clone();
-            async move { api.search(&q).await }
-        });
-        for res in futures_util::future::join_all(futs).await.into_iter().flatten() {
-            candidates.extend(res.tracks);
+            async move {
+                if let Some(ref sid) = rec.spotify_id
+                    && let Ok(Some(tr)) = api.get_track(sid).await
+                    && !is_junk_variant(&tr.title, &tr.artist)
+                {
+                    return Some(tr);
+                }
+                if !rec.artist.is_empty() && !rec.title.is_empty() {
+                    return resolve_exact_track(&api, &rec.artist, &rec.title).await;
+                }
+                None
+            }
+        }));
+
+        let exact_resolve_fut = futures_util::future::join_all(
+            exact_pairs.into_iter().take(6).map(|(art, title)| {
+                let api = api_client.clone();
+                async move { resolve_exact_track(&api, &art, &title).await }
+            }),
+        );
+
+        let broad_resolve_fut =
+            futures_util::future::join_all(broad_queries.into_iter().take(5).map(|q| {
+                let api = api_client.clone();
+                async move {
+                    api.search_tracks(&q, 6)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|t| !is_junk_variant(&t.title, &t.artist))
+                        .collect::<Vec<_>>()
+                }
+            }));
+
+        let (recco_tracks, exact_tracks, broad_batches) =
+            tokio::join!(recco_resolve_fut, exact_resolve_fut, broad_resolve_fut);
+
+        for tr in recco_tracks.into_iter().flatten() {
+            candidates.push(tr);
+        }
+        for tr in exact_tracks.into_iter().flatten() {
+            candidates.push(tr);
+        }
+        for batch in broad_batches {
+            candidates.extend(batch);
         }
     }
 
@@ -307,58 +465,91 @@ pub async fn fetch_wave_batch(
         }
     }
 
-    // Enrich candidate tracks with ReccoBeats audio features so acoustic similarity is exact.
-    let uncached_candidates: Vec<(String, String)> = candidates
+    // Deduplicate by both exact key AND canonical (primary_artist, canonical_title) BEFORE audio enrichment!
+    let mut dedup_keys: HashSet<String> = HashSet::new();
+    let mut dedup_canon: HashSet<String> = HashSet::new();
+    let mut clean_candidates: Vec<Track> = Vec::with_capacity(candidates.len());
+    for t in candidates {
+        let key = t.key();
+        if exclude_keys.contains(&key) || profile.disliked_keys.contains(&key) {
+            continue;
+        }
+        if !dedup_keys.insert(key) {
+            continue;
+        }
+        let canon = format!(
+            "{}::{}",
+            primary_artist(&t.artist).unwrap_or_default(),
+            canonical_title(&t.title)
+        );
+        if !dedup_canon.insert(canon) {
+            continue;
+        }
+        clean_candidates.push(t);
+    }
+
+    // Stage 3: Enrich remaining uncached candidate tracks with ReccoBeats audio features.
+    let uncached_candidates: Vec<(String, String)> = clean_candidates
         .iter()
         .filter_map(|t| {
             let TrackSource::Spotify { id, .. } = &t.source else {
                 return None;
             };
             let key = t.key();
-            if features_map.contains_key(&key) {
-                None
-            } else {
-                Some((id.clone(), key))
+            if let Some(f) = disk_cache.entries.get(&key)
+                && (f.has_audio() || f.missing_audio_until_unix > now)
+            {
+                return None;
             }
+            Some((id.clone(), key))
         })
         .take(36)
         .collect();
 
-    if !uncached_candidates.is_empty() {
+    if !uncached_candidates.is_empty() && !CB_RECCOBEATS.is_open() {
         let fetched = fetch_reccobeats_audio_features(&http, &uncached_candidates).await;
         if !fetched.is_empty() {
             used_reccobeats = true;
-            features_dirty = true;
-            for (k, feat) in fetched {
-                features_map.insert(k, feat);
+        }
+        for (_, key) in &uncached_candidates {
+            if let Some(feat) = fetched.get(key) {
+                disk_cache.entries.insert(key.clone(), feat.clone());
+                cache_dirty = true;
+            } else {
+                let entry = disk_cache.entries.entry(key.clone()).or_default();
+                if !entry.has_audio() {
+                    entry.missing_audio_until_unix = now + NEGATIVE_AUDIO_TTL_SECS;
+                    entry.updated_at_unix = now;
+                    cache_dirty = true;
+                }
             }
         }
     }
 
-    if features_dirty {
-        let to_save = features_map.clone();
+    if cache_dirty {
+        let to_save = disk_cache.clone();
         let path_save = feature_cache_path.clone();
-        tokio::task::spawn_blocking(move || save_feature_cache(&path_save, &to_save));
+        tokio::task::spawn_blocking(move || save_wave_cache(&path_save, to_save));
     }
 
-    // Build direct Liked-Track Anchor embeddings (Sona-style nearest-neighbor matching to liked songs).
+    // Build direct Liked-Track Anchor embeddings across up to 80 liked tracks.
     let liked_anchors: Vec<LikedAnchor> = liked_tracks
         .iter()
-        .take(60)
+        .take(80)
         .map(|t| {
-            let emb = compute_track_embedding(t, features_map.get(&t.key()));
+            let emb = compute_track_embedding(t, disk_cache.entries.get(&t.key()));
             LikedAnchor {
+                key: t.key(),
                 title: t.title.clone(),
-                artist: t.artist.clone(),
                 embedding: emb,
             }
         })
         .collect();
 
-    // Score with Liked-Track NN Similarity + Dual-Horizon + Shared LinUCB + Thompson Sampling + Context.
+    // Score with Prior-Leaking Ridge LinUCB + Target-Aware Sequential Attention + Liked-NN + Transition Graph.
     let scored = score_candidates(
-        candidates,
-        &features_map,
+        clean_candidates,
+        &disk_cache.entries,
         &liked_anchors,
         &profile,
         &known_keys,
@@ -367,13 +558,14 @@ pub async fn fetch_wave_batch(
         mode,
         context,
         tod,
+        now,
     );
 
-    // Rerank with Fast Greedy MAP DPP + MMR + Smooth Tempo/Energy Transitions.
+    // Rerank with mathematically PSD Fast Greedy MAP DPP + smooth tempo/energy transitions.
     let recent_art_vec: Vec<String> = profile.recent_artists.iter().cloned().collect();
     let final_candidates = diversify_and_order(scored, target_count, &recent_art_vec, mode);
 
-    // Prefetch cover art for the first 4 upcoming tracks into disk cache so UI displays them instantly.
+    // Non-blocking async cover-art prefetch for top 4 upcoming tracks.
     let prefetch_urls: Vec<String> = final_candidates
         .iter()
         .take(4)
@@ -388,7 +580,7 @@ pub async fn fetch_wave_batch(
                 let d = pf_dir.clone();
                 async move {
                     let path = crate::cache::disk_cache_path(&d, &url);
-                    if !path.exists()
+                    if !tokio::fs::try_exists(&path).await.unwrap_or(true)
                         && let Ok(resp) = c.get(&url).timeout(Duration::from_secs(5)).send().await
                         && resp.status().is_success()
                         && let Ok(bytes) = resp.bytes().await
@@ -435,13 +627,177 @@ pub async fn fetch_wave_batch(
     } else {
         sources.push("Локальная медиатека");
     }
-    let source_label = format!("Wave v2 · {}", sources.join(" + "));
+    let source_label = format!("Wave v3 · {}", sources.join(" + "));
 
     WaveBatch {
         tracks,
         meta_by_key,
+        used_seed_ids: liked_seed_ids,
         source_label,
     }
+}
+
+/// Resolves a specific `(artist, title)` pair via `type=track` search (`limit=3`),
+/// verifying normalized token overlap and rejecting karaoke/tribute/slowed junk.
+async fn resolve_exact_track(api: &SpotifyApiClient, artist: &str, title: &str) -> Option<Track> {
+    if is_junk_variant(title, artist) {
+        return None;
+    }
+    let query = format!("{artist} {title}");
+    let results = api.search_tracks(&query, 3).await.ok()?;
+    let target_title = canonical_title(title);
+    let target_artist = primary_artist(artist).unwrap_or_else(|| artist.to_lowercase());
+
+    let mut best: Option<(f32, Track)> = None;
+    for tr in results {
+        if is_junk_variant(&tr.title, &tr.artist) {
+            continue;
+        }
+        let cand_title = canonical_title(&tr.title);
+        let cand_artist = primary_artist(&tr.artist).unwrap_or_default();
+        let t_sim = token_dice(&target_title, &cand_title);
+        let a_sim = token_dice(&target_artist, &cand_artist);
+        let combined = 0.55 * t_sim + 0.45 * a_sim;
+        if t_sim >= 0.45
+            && a_sim >= 0.45
+            && combined >= 0.55
+            && best.as_ref().map(|(s, _)| combined > *s).unwrap_or(true)
+        {
+            best = Some((combined, tr));
+        }
+    }
+    best.map(|(_, tr)| tr)
+}
+
+/// Token-level Dice similarity coefficient in `[0.0, 1.0]`.
+pub fn token_dice(a: &str, b: &str) -> f32 {
+    if a == b && !a.is_empty() {
+        return 1.0;
+    }
+    let ta: HashSet<&str> = a
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let tb: HashSet<&str> = b
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if ta.is_empty() || tb.is_empty() {
+        return 0.0;
+    }
+    let inter = ta.intersection(&tb).count() as f32;
+    (2.0 * inter) / (ta.len() + tb.len()) as f32
+}
+
+/// Intelligent seed selection anchored on current session mood, taste clusters, and active context
+/// across the FULL liked library (with recent-seed rotation and artist deduplication).
+fn pick_intelligent_seeds(
+    liked_tracks: &[Track],
+    recent_tracks: &[Track],
+    seed_track: Option<&Track>,
+    profile: &WaveProfile,
+    features_map: &HashMap<String, TrackFeatures>,
+    context: WaveContext,
+    tod: TimeOfDay,
+) -> (Vec<String>, Vec<String>) {
+    let mut seed_ids: Vec<String> = Vec::new();
+    let mut deezer_artists: Vec<String> = Vec::new();
+    let mut used_ids: HashSet<String> = HashSet::new();
+    let mut used_artists: HashSet<String> = HashSet::new();
+
+    if let Some(st) = seed_track {
+        if let TrackSource::Spotify { id, .. } = &st.source {
+            used_ids.insert(id.clone());
+            seed_ids.push(id.clone());
+        }
+        if let Some(p) = primary_artist(&st.artist) {
+            used_artists.insert(p.clone());
+            deezer_artists.push(p);
+        }
+    }
+
+    let ctx_anchor = context.to_anchor_embedding(tod);
+    let short_vec = profile.short_embedding();
+    let has_short = l2_norm(&short_vec) > 1e-4;
+    let seed = jitter_seed();
+
+    // Score every liked track across the entire library (not just take(60)!).
+    let mut scored_liked: Vec<(f32, String, Option<String>)> = liked_tracks
+        .iter()
+        .filter_map(|t| {
+            let TrackSource::Spotify { id, .. } = &t.source else {
+                return None;
+            };
+            let key = t.key();
+            if profile.disliked_keys.contains(&key) {
+                return None;
+            }
+            let emb = compute_track_embedding(t, features_map.get(&key));
+            let ctx_sim = ctx_anchor
+                .as_ref()
+                .map(|a| dot_embed(a, &emb))
+                .unwrap_or(0.0);
+            let sess_sim = if has_short {
+                dot_embed(&short_vec, &emb)
+            } else {
+                profile.long_term_similarity(&emb)
+            };
+            let art_aff = primary_artist(&t.artist)
+                .and_then(|a| profile.artist_scores.get(&a).copied())
+                .unwrap_or(0.0)
+                .clamp(-3.0, 6.0)
+                / 6.0;
+            let recent_seed_pen = if profile.recent_seed_ids.contains(id) {
+                -1.2
+            } else {
+                0.0
+            };
+            let jitter = pseudo_jitter(id, seed) * 0.55;
+            let score = 0.45 * ctx_sim + 0.35 * sess_sim + 0.20 * art_aff + recent_seed_pen + jitter;
+            Some((score, id.clone(), primary_artist(&t.artist)))
+        })
+        .collect();
+
+    scored_liked.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    for (_, id, art) in scored_liked {
+        if seed_ids.len() >= 5 && deezer_artists.len() >= 3 {
+            break;
+        }
+        if let Some(ref a) = art
+            && !used_artists.insert(a.clone())
+        {
+            continue;
+        }
+        if seed_ids.len() < 5 && used_ids.insert(id.clone()) {
+            seed_ids.push(id);
+        }
+        if deezer_artists.len() < 3
+            && let Some(a) = art
+            && !a.is_empty()
+            && a != "unknown artist"
+        {
+            deezer_artists.push(a);
+        }
+    }
+
+    // Fallback to recent tracks if liked library was sparse.
+    if deezer_artists.len() < 3 {
+        for t in recent_tracks.iter().take(20) {
+            if deezer_artists.len() >= 3 {
+                break;
+            }
+            if let Some(a) = primary_artist(&t.artist)
+                && !a.is_empty()
+                && a != "unknown artist"
+                && used_artists.insert(a.clone())
+            {
+                deezer_artists.push(a);
+            }
+        }
+    }
+
+    (seed_ids, deezer_artists)
 }
 
 fn build_context_queries(
@@ -477,7 +833,6 @@ fn build_context_queries(
         }
     }
 
-    // Extra Russian-native query when Russian language is explicitly selected.
     if ctx.language == WaveLanguage::Russian {
         let ru_genre = match ctx.genre {
             WaveGenre::HipHop => "русский рэп",
@@ -501,179 +856,14 @@ fn build_context_queries(
     queries
 }
 
-/// Fetches Spotify-compatible audio features from ReccoBeats public API (no API key required).
-async fn fetch_reccobeats_audio_features(
-    http: &Client,
-    id_key_pairs: &[(String, String)],
-) -> Vec<(String, TrackFeatures)> {
-    let mut out = Vec::new();
-    if id_key_pairs.is_empty() {
-        return out;
-    }
-    let id_to_key: HashMap<&str, &str> = id_key_pairs
-        .iter()
-        .map(|(id, k)| (id.as_str(), k.as_str()))
-        .collect();
-    let ids_param: String = id_key_pairs
-        .iter()
-        .map(|(id, _)| id.as_str())
-        .collect::<Vec<_>>()
-        .join(",");
-
-    let url = format!("{RECCOBEATS_API_BASE}/audio-features?ids={ids_param}");
-    let Ok(resp) = http
-        .get(&url)
-        .header("Accept", "application/json")
-        .timeout(Duration::from_secs(3))
-        .send()
-        .await
-    else {
-        return out;
-    };
-    if !resp.status().is_success() {
-        return out;
-    }
-    let Ok(v) = resp.json::<Value>().await else {
-        return out;
-    };
-    let items = v["content"]
-        .as_array()
-        .or_else(|| v.as_array());
-    let Some(list) = items else {
-        return out;
-    };
-
-    let now = now_unix();
-    for item in list {
-        // ReccoBeats returns `href` containing the Spotify ID or `id`.
-        let spotify_id = item["href"]
-            .as_str()
-            .and_then(|h| h.rsplit('/').next())
-            .or_else(|| item["id"].as_str());
-        let Some(sid) = spotify_id else {
-            continue;
-        };
-        let Some(&track_key) = id_to_key.get(sid) else {
-            continue;
-        };
-        let feat = TrackFeatures {
-            tempo: item["tempo"].as_f64().map(|x| x as f32),
-            energy: item["energy"].as_f64().map(|x| x as f32),
-            valence: item["valence"].as_f64().map(|x| x as f32),
-            danceability: item["danceability"].as_f64().map(|x| x as f32),
-            acousticness: item["acousticness"].as_f64().map(|x| x as f32),
-            instrumentalness: item["instrumentalness"].as_f64().map(|x| x as f32),
-            speechiness: item["speechiness"].as_f64().map(|x| x as f32),
-            loudness_db: item["loudness"].as_f64().map(|x| x as f32),
-            tags: Vec::new(),
-            similar_artists: Vec::new(),
-            popularity_hint: None,
-            updated_at_unix: now,
-        };
-        out.push((track_key.to_string(), feat));
-    }
-    out
-}
-
 struct ReccoRec {
     spotify_id: Option<String>,
     title: String,
     artist: String,
 }
 
-fn pick_liked_spotify_seeds(
-    liked_tracks: &[Track],
-    seed_track: Option<&Track>,
-    max_seeds: usize,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-
-    if let Some(st) = seed_track
-        && let TrackSource::Spotify { id, .. } = &st.source
-        && seen.insert(id.clone())
-    {
-        out.push(id.clone());
-    }
-
-    // Sample diversely across top 60 liked tracks using jitter_seed so every batch explores fresh liked songs.
-    let seed = jitter_seed();
-    let mut pool: Vec<(f32, String, Option<String>)> = liked_tracks
-        .iter()
-        .take(60)
-        .filter_map(|t| {
-            let TrackSource::Spotify { id, .. } = &t.source else {
-                return None;
-            };
-            let j = pseudo_jitter(id, seed);
-            Some((j, id.clone(), primary_artist(&t.artist)))
-        })
-        .collect();
-    pool.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-    let mut used_artists = HashSet::new();
-    for (_, id, art) in pool {
-        if out.len() >= max_seeds {
-            break;
-        }
-        if let Some(ref a) = art
-            && !used_artists.insert(a.clone())
-        {
-            continue;
-        }
-        if seen.insert(id.clone()) {
-            out.push(id);
-        }
-    }
-    out
-}
-
-fn pick_liked_artists(
-    liked_tracks: &[Track],
-    seed_track: Option<&Track>,
-    fallback_seeds: &[String],
-    max_count: usize,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-
-    if let Some(st) = seed_track
-        && let Some(p) = primary_artist(&st.artist)
-        && seen.insert(p.clone())
-    {
-        out.push(p);
-    }
-
-    let seed = jitter_seed();
-    let mut pool: Vec<(f32, String)> = liked_tracks
-        .iter()
-        .take(60)
-        .filter_map(|t| primary_artist(&t.artist))
-        .map(|a| (pseudo_jitter(&a, seed ^ 0x9e37_79b9_7f4a_7c15), a))
-        .collect();
-    pool.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-    for (_, art) in pool {
-        if out.len() >= max_count {
-            break;
-        }
-        if !art.is_empty() && art != "unknown artist" && seen.insert(art.clone()) {
-            out.push(art);
-        }
-    }
-    for a in fallback_seeds {
-        if out.len() >= max_count {
-            break;
-        }
-        if seen.insert(a.clone()) {
-            out.push(a.clone());
-        }
-    }
-    out
-}
-
-/// Calls ReccoBeats neural track recommendation API directly using the user's liked Spotify Track IDs
-/// (+ disliked IDs as `negativeSeeds` + optional Mood/Activity acoustic targets).
+/// Calls ReccoBeats neural track recommendation API using deduplicated acoustic target params
+/// (fixes HTTP 400 when combining e.g. Energetic + Workout).
 async fn fetch_reccobeats_recommendations(
     http: &Client,
     seed_ids: &[String],
@@ -694,56 +884,71 @@ async fn fetch_reccobeats_recommendations(
         params.push(("negativeSeeds", neg.clone()));
     }
 
-    // Apply acoustic mood/activity targets directly into the neural recommendation request.
+    // Deduplicate scalar acoustic targets (activity refines mood cleanly instead of duplicate keys).
+    let mut targets: HashMap<&str, f32> = HashMap::new();
     match context.mood {
         WaveMood::Energetic => {
-            params.push(("energy", "0.85".into()));
-            params.push(("danceability", "0.72".into()));
+            targets.insert("energy", 0.85);
+            targets.insert("danceability", 0.72);
         }
         WaveMood::Chill => {
-            params.push(("energy", "0.30".into()));
-            params.push(("acousticness", "0.60".into()));
+            targets.insert("energy", 0.30);
+            targets.insert("acousticness", 0.60);
         }
         WaveMood::Melancholic => {
-            params.push(("valence", "0.20".into()));
-            params.push(("energy", "0.38".into()));
+            targets.insert("valence", 0.20);
+            targets.insert("energy", 0.38);
         }
         WaveMood::Happy => {
-            params.push(("valence", "0.85".into()));
-            params.push(("energy", "0.70".into()));
+            targets.insert("valence", 0.85);
+            targets.insert("energy", 0.70);
         }
         WaveMood::Focus => {
-            params.push(("instrumentalness", "0.75".into()));
-            params.push(("energy", "0.35".into()));
+            targets.insert("instrumentalness", 0.75);
+            targets.insert("energy", 0.35);
         }
         WaveMood::Any => {}
     }
     match context.activity {
-        WaveActivity::Workout => params.push(("energy", "0.90".into())),
-        WaveActivity::Sleep => {
-            params.push(("energy", "0.18".into()));
-            params.push(("acousticness", "0.75".into()));
+        WaveActivity::Workout => {
+            targets.insert("energy", 0.90);
         }
-        WaveActivity::Party => params.push(("danceability", "0.85".into())),
+        WaveActivity::Sleep => {
+            targets.insert("energy", 0.18);
+            targets.insert("acousticness", 0.75);
+        }
+        WaveActivity::Party => {
+            targets.insert("danceability", 0.85);
+        }
         _ => {}
+    }
+    for (k, v) in targets {
+        params.push((k, format!("{v:.2}")));
     }
 
     let Ok(resp) = http
         .get(format!("{RECCOBEATS_API_BASE}/track/recommendation"))
         .header("Accept", "application/json")
         .query(&params)
-        .timeout(Duration::from_secs(4))
+        .timeout(Duration::from_secs(3))
         .send()
         .await
     else {
+        CB_RECCOBEATS.record_failure();
         return out;
     };
     if !resp.status().is_success() {
+        if resp.status().is_server_error() || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+        {
+            CB_RECCOBEATS.record_failure();
+        }
         return out;
     }
     let Ok(v) = resp.json::<Value>().await else {
         return out;
     };
+    CB_RECCOBEATS.record_success();
+
     let items = v["content"].as_array().or_else(|| v.as_array());
     let Some(list) = items else {
         return out;
@@ -780,154 +985,345 @@ async fn fetch_reccobeats_recommendations(
     out
 }
 
-/// Fetches similar tracks & similar artists from Deezer's free public API
-/// (`/artist/{id}/radio` + `/artist/{id}/related`, zero API key required).
-async fn fetch_deezer_similar_queries(http: &Client, artist_name: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let search_url = format!(
-        "{DEEZER_API_BASE}/search/artist?q={}&limit=1",
-        enc(artist_name)
-    );
+async fn fetch_reccobeats_audio_features(
+    http: &Client,
+    id_key_pairs: &[(String, String)],
+) -> HashMap<String, TrackFeatures> {
+    let mut out = HashMap::new();
+    if id_key_pairs.is_empty() {
+        return out;
+    }
+    let id_to_key: HashMap<&str, &str> = id_key_pairs
+        .iter()
+        .map(|(id, k)| (id.as_str(), k.as_str()))
+        .collect();
+    let ids_param: String = id_key_pairs
+        .iter()
+        .map(|(id, _)| id.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let url = format!("{RECCOBEATS_API_BASE}/audio-features?ids={ids_param}");
     let Ok(resp) = http
-        .get(&search_url)
+        .get(&url)
+        .header("Accept", "application/json")
         .timeout(Duration::from_secs(3))
         .send()
         .await
     else {
+        CB_RECCOBEATS.record_failure();
         return out;
     };
+    if !resp.status().is_success() {
+        if resp.status().is_server_error() || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+        {
+            CB_RECCOBEATS.record_failure();
+        }
+        return out;
+    }
     let Ok(v) = resp.json::<Value>().await else {
         return out;
     };
-    let Some(artist_id) = v["data"][0]["id"].as_u64() else {
+    CB_RECCOBEATS.record_success();
+
+    let items = v["content"].as_array().or_else(|| v.as_array());
+    let Some(list) = items else {
         return out;
     };
 
+    let now = now_unix();
+    for item in list {
+        let spotify_id = item["href"]
+            .as_str()
+            .and_then(|h| h.rsplit('/').next())
+            .map(|s| s.split('?').next().unwrap_or(s))
+            .or_else(|| item["id"].as_str());
+        let Some(sid) = spotify_id else {
+            continue;
+        };
+        let Some(&track_key) = id_to_key.get(sid) else {
+            continue;
+        };
+        let feat = TrackFeatures {
+            tempo: item["tempo"].as_f64().map(|x| x as f32),
+            energy: item["energy"].as_f64().map(|x| x as f32),
+            valence: item["valence"].as_f64().map(|x| x as f32),
+            danceability: item["danceability"].as_f64().map(|x| x as f32),
+            acousticness: item["acousticness"].as_f64().map(|x| x as f32),
+            instrumentalness: item["instrumentalness"].as_f64().map(|x| x as f32),
+            speechiness: item["speechiness"].as_f64().map(|x| x as f32),
+            loudness_db: item["loudness"].as_f64().map(|x| x as f32),
+            tags: Vec::new(),
+            similar_artists: Vec::new(),
+            popularity_hint: None,
+            updated_at_unix: now,
+            missing_audio_until_unix: 0,
+        };
+        out.insert(track_key.to_string(), feat);
+    }
+    out
+}
+
+struct DeezerResult {
+    radio_pairs: Vec<TrackPair>,
+    related_artists: Vec<String>,
+    new_artist_id: Option<(String, u64)>,
+    new_graph: Option<(u64, Vec<TrackPair>, Vec<String>)>,
+}
+
+/// Fetches similar tracks & artists from Deezer with artist-name verification, self-artist
+/// filtering, TTL caching, and circuit breaker protection.
+async fn fetch_deezer_similar(
+    http: &Client,
+    artist_name: &str,
+    cached_ids: &HashMap<String, (u64, i64)>,
+    cached_graphs: &HashMap<u64, DeezerGraphEntry>,
+    now: i64,
+) -> DeezerResult {
+    let empty = DeezerResult {
+        radio_pairs: Vec::new(),
+        related_artists: Vec::new(),
+        new_artist_id: None,
+        new_graph: None,
+    };
+    let art_lower = artist_name.trim().to_lowercase();
+    if art_lower.is_empty() {
+        return empty;
+    }
+
+    let mut new_artist_id = None;
+    let artist_id = if let Some(&(id, ts)) = cached_ids.get(&art_lower)
+        && now.saturating_sub(ts) < DEEZER_ARTIST_TTL_SECS
+    {
+        id
+    } else {
+        let search_url = format!("{DEEZER_API_BASE}/search/artist?q={}&limit=3", enc(artist_name));
+        let Ok(resp) = http.get(&search_url).timeout(Duration::from_secs(2)).send().await else {
+            CB_DEEZER.record_failure();
+            return empty;
+        };
+        if !resp.status().is_success() {
+            CB_DEEZER.record_failure();
+            return empty;
+        }
+        let Ok(v) = resp.json::<Value>().await else {
+            return empty;
+        };
+        if v.get("error").is_some() {
+            CB_DEEZER.record_failure();
+            return empty;
+        }
+        CB_DEEZER.record_success();
+
+        // Verify artist name matches closely (prevents wrong-artist pollution).
+        let matched = v["data"].as_array().and_then(|arr| {
+            arr.iter().find_map(|item| {
+                let name = item["name"].as_str()?;
+                let id = item["id"].as_u64()?;
+                if token_dice(&art_lower, &name.to_lowercase()) >= 0.60 {
+                    Some(id)
+                } else {
+                    None
+                }
+            })
+        });
+        let Some(id) = matched else {
+            return empty;
+        };
+        new_artist_id = Some((art_lower.clone(), id));
+        id
+    };
+
+    if let Some((radio, related, ts)) = cached_graphs.get(&artist_id)
+        && now.saturating_sub(*ts) < GRAPH_CACHE_TTL_SECS
+    {
+        return DeezerResult {
+            radio_pairs: shuffle_with_jitter(radio.clone()),
+            related_artists: related.clone(),
+            new_artist_id,
+            new_graph: None,
+        };
+    }
+
     let radio_url = format!("{DEEZER_API_BASE}/artist/{artist_id}/radio?limit=14");
     let related_url = format!("{DEEZER_API_BASE}/artist/{artist_id}/related?limit=6");
-
     let (radio_res, related_res) = tokio::join!(
-        http.get(&radio_url).timeout(Duration::from_secs(3)).send(),
-        http.get(&related_url).timeout(Duration::from_secs(3)).send(),
+        http.get(&radio_url).timeout(Duration::from_secs(2)).send(),
+        http.get(&related_url).timeout(Duration::from_secs(2)).send(),
     );
 
-    let mut seen = HashSet::new();
-    let base_artist_lower = artist_name.to_lowercase();
+    let mut radio_pairs = Vec::new();
+    let mut related_artists = Vec::new();
+    let mut seen_pair = HashSet::new();
+    let mut seen_art = HashSet::new();
 
     if let Ok(resp) = radio_res
+        && resp.status().is_success()
         && let Ok(rv) = resp.json::<Value>().await
+        && rv.get("error").is_none()
         && let Some(list) = rv["data"].as_array()
     {
         for item in list {
             let title = item["title"].as_str().unwrap_or_default().trim();
             let art = item["artist"]["name"].as_str().unwrap_or_default().trim();
-            // Prefer tracks by *other* similar artists rather than repeating the seed artist.
-            if !title.is_empty() && !art.is_empty() {
-                let q = format!("{art} {title}");
-                if seen.insert(q.to_lowercase()) {
-                    out.push(q);
+            // Strictly exclude the seed artist's own tracks so Deezer Radio discovers OTHER similar artists!
+            if !title.is_empty()
+                && !art.is_empty()
+                && art.to_lowercase() != art_lower
+                && !is_junk_variant(title, art)
+            {
+                let k = format!("{}::{}", art.to_lowercase(), title.to_lowercase());
+                if seen_pair.insert(k) {
+                    radio_pairs.push((art.to_string(), title.to_string()));
                 }
             }
         }
     }
 
     if let Ok(resp) = related_res
+        && resp.status().is_success()
         && let Ok(rv) = resp.json::<Value>().await
+        && rv.get("error").is_none()
         && let Some(list) = rv["data"].as_array()
     {
         for item in list {
             let art = item["name"].as_str().unwrap_or_default().trim();
             if !art.is_empty()
-                && art.to_lowercase() != base_artist_lower
-                && seen.insert(art.to_lowercase())
+                && art.to_lowercase() != art_lower
+                && seen_art.insert(art.to_lowercase())
             {
-                out.push(art.to_string());
+                related_artists.push(art.to_string());
             }
         }
     }
 
-    let seed = jitter_seed();
-    out.sort_by(|a, b| {
-        pseudo_jitter(b, seed)
-            .partial_cmp(&pseudo_jitter(a, seed))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    out
+    let new_graph = if !radio_pairs.is_empty() || !related_artists.is_empty() {
+        Some((artist_id, radio_pairs.clone(), related_artists.clone()))
+    } else {
+        None
+    };
+
+    DeezerResult {
+        radio_pairs: shuffle_with_jitter(radio_pairs),
+        related_artists,
+        new_artist_id,
+        new_graph,
+    }
 }
 
-async fn fetch_lastfm_queries(
+async fn fetch_lastfm_pairs(
     http: &Client,
     api_key: &str,
     seed_track: Option<&Track>,
     seed_artists: &[String],
     liked_tracks: &[Track],
-) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-
+    cached: &HashMap<String, LastfmGraphEntry>,
+    now: i64,
+) -> (Vec<TrackPair>, Option<(String, Vec<TrackPair>)>) {
     let anchor_track = seed_track.or_else(|| {
         if liked_tracks.is_empty() {
             None
         } else {
-            let idx = (jitter_seed() as usize) % liked_tracks.len().min(30);
+            let idx = (jitter_seed() as usize) % liked_tracks.len().min(40);
             liked_tracks.get(idx)
         }
     });
 
-    if let Some(t) = anchor_track
-        && let Some(artist) = primary_artist(&t.artist)
+    let Some(t) = anchor_track else {
+        return (Vec::new(), None);
+    };
+    let Some(artist) = primary_artist(&t.artist) else {
+        return (Vec::new(), None);
+    };
+    let cache_key = format!("{}::{}", artist, t.title.to_lowercase());
+    if let Some((pairs, ts)) = cached.get(&cache_key)
+        && now.saturating_sub(*ts) < GRAPH_CACHE_TTL_SECS
     {
-        let url = format!(
-            "{LASTFM_API_BASE}?method=track.getSimilar&artist={}&track={}&api_key={}&format=json&limit=14",
-            enc(&artist),
-            enc(&t.title),
-            enc(api_key)
-        );
-        if let Ok(resp) = http.get(&url).timeout(Duration::from_secs(4)).send().await
-            && let Ok(v) = resp.json::<Value>().await
-            && let Some(list) = v["similartracks"]["track"].as_array()
-        {
-            for item in list {
-                let name = item["name"].as_str().unwrap_or_default().trim();
-                let art = item["artist"]["name"].as_str().unwrap_or_default().trim();
-                if !name.is_empty() && !art.is_empty() {
-                    let q = format!("{art} {name}");
-                    if seen.insert(q.to_lowercase()) {
-                        out.push(q);
+        return (shuffle_with_jitter(pairs.clone()), None);
+    }
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    let url = format!(
+        "{LASTFM_API_BASE}?method=track.getSimilar&artist={}&track={}&api_key={}&format=json&limit=12",
+        enc(&artist),
+        enc(&t.title),
+        enc(api_key)
+    );
+    match http.get(&url).timeout(Duration::from_secs(3)).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(v) = resp.json::<Value>().await {
+                if v.get("error").is_some() {
+                    CB_LASTFM.record_failure();
+                    return (Vec::new(), None);
+                }
+                CB_LASTFM.record_success();
+                if let Some(list) = v["similartracks"]["track"].as_array() {
+                    for item in list {
+                        let name = item["name"].as_str().unwrap_or_default().trim();
+                        let art = item["artist"]["name"].as_str().unwrap_or_default().trim();
+                        if !name.is_empty()
+                            && !art.is_empty()
+                            && !is_junk_variant(name, art)
+                            && seen.insert(format!("{}::{}", art.to_lowercase(), name.to_lowercase()))
+                        {
+                            out.push((art.to_string(), name.to_string()));
+                        }
                     }
                 }
             }
         }
+        _ => {
+            CB_LASTFM.record_failure();
+            return (Vec::new(), None);
+        }
     }
 
-    if out.len() < 6
-        && let Some(artist) = seed_artists.first()
+    // If track.getSimilar returned too few items, supplement with top track of similar artists.
+    if out.len() < 4
+        && let Some(seed_art) = seed_artists.first()
     {
-        let url = format!(
-            "{LASTFM_API_BASE}?method=artist.getSimilar&artist={}&api_key={}&format=json&limit=10",
-            enc(artist),
+        let url2 = format!(
+            "{LASTFM_API_BASE}?method=artist.getSimilar&artist={}&api_key={}&format=json&limit=6",
+            enc(seed_art),
             enc(api_key)
         );
-        if let Ok(resp) = http.get(&url).timeout(Duration::from_secs(4)).send().await
+        if let Ok(resp) = http.get(&url2).timeout(Duration::from_secs(2)).send().await
+            && resp.status().is_success()
             && let Ok(v) = resp.json::<Value>().await
+            && v.get("error").is_none()
             && let Some(list) = v["similarartists"]["artist"].as_array()
         {
             for item in list {
                 let art = item["name"].as_str().unwrap_or_default().trim();
-                if !art.is_empty() && seen.insert(art.to_lowercase()) {
-                    out.push(art.to_string());
+                if !art.is_empty()
+                    && seen.insert(art.to_lowercase())
+                {
+                    out.push((art.to_string(), String::new()));
                 }
             }
         }
     }
 
+    let new_entry = if !out.is_empty() {
+        Some((cache_key, out.clone()))
+    } else {
+        None
+    };
+    (shuffle_with_jitter(out), new_entry)
+}
+
+fn shuffle_with_jitter(mut pairs: Vec<(String, String)>) -> Vec<(String, String)> {
     let seed = jitter_seed();
-    out.sort_by(|a, b| {
-        pseudo_jitter(b, seed)
-            .partial_cmp(&pseudo_jitter(a, seed))
+    pairs.sort_by(|a, b| {
+        let ka = format!("{}::{}", a.0, a.1);
+        let kb = format!("{}::{}", b.0, b.1);
+        pseudo_jitter(&kb, seed)
+            .partial_cmp(&pseudo_jitter(&ka, seed))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    out
+    pairs
 }
 
 fn enc(s: &str) -> String {

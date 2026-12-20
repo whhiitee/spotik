@@ -6,6 +6,8 @@ impl SpotikApp {
             return;
         }
         self.wave_active = false;
+        self.wave_loading = false;
+        self.wave_seq = self.wave_seq.wrapping_add(1);
         self.current_track_is_organic = true;
         self.queue = list;
         self.queue_index = Some(start_index);
@@ -61,6 +63,8 @@ impl SpotikApp {
         self.wave_profile.record_dislike_with_features(
             &track,
             meta.as_ref().and_then(|m| m.features.as_ref()),
+            self.config.wave_context.has_filters(),
+            self.config.wave_mode,
             meta.as_ref().map(|m| m.bucket),
             meta.as_ref().map(|m| &m.bandit_x),
         );
@@ -88,9 +92,19 @@ impl SpotikApp {
     }
 
     pub(super) fn request_more_wave_tracks(&mut self, replace_and_play: bool) {
-        if self.wave_loading {
-            return;
+        if !replace_and_play {
+            if self.wave_loading {
+                return;
+            }
+            if let Some(until) = self.wave_empty_backoff_until
+                && Instant::now() < until
+            {
+                return;
+            }
         }
+        // Explicit user actions (replace_and_play = true) always supersede any in-flight preload!
+        self.wave_seq = self.wave_seq.wrapping_add(1);
+        let seq = self.wave_seq;
         self.wave_loading = true;
         let api = self.spotify_api.clone();
         let http = self.http.clone();
@@ -105,11 +119,26 @@ impl SpotikApp {
         let recent_tracks = self.recent_tracks.clone();
         let local_tracks = self.local_tracks.clone();
         let profile = self.wave_profile.clone();
-        let exclude_keys: HashSet<String> = if replace_and_play {
-            HashSet::new()
-        } else {
-            self.queue.iter().map(|t| t.key()).collect()
-        };
+
+        let mut exclude_keys: HashSet<String> = self
+            .config
+            .recent_track_keys
+            .iter()
+            .take(15)
+            .cloned()
+            .collect();
+        if let Some(cur) = self.current_track() {
+            exclude_keys.insert(cur.key());
+        }
+        if !replace_and_play {
+            for t in &self.queue {
+                exclude_keys.insert(t.key());
+            }
+        }
+        if let Some(ref st) = seed_track {
+            exclude_keys.remove(&st.key());
+        }
+
         let feature_cache_path = self.paths.wave_features_cache_file.clone();
         let covers_dir = self.paths.covers_dir.clone();
         let tx = self.event_tx.clone();
@@ -133,6 +162,7 @@ impl SpotikApp {
             )
             .await;
             let _ = tx.send(AppEvent::WaveBatchLoaded {
+                seq,
                 batch,
                 replace_and_play,
             });
@@ -392,10 +422,11 @@ impl SpotikApp {
         let Some(idx) = self.queue_index else {
             return;
         };
-        // Yambda-5B continuous completion-ratio feedback (including >100% loops/rewinds) + bandit update.
+        // Yambda-5B continuous completion-ratio feedback using actual listened duration
+        // (avoids faking 100% completion when user seeks forward then skips).
         if let Some(cur) = self.queue.get(idx).cloned() {
             let dur = cur.duration_ms.max(1) as f32;
-            let listened = self.track_accumulated_listen_ms.max(self.position_ms) as f32;
+            let listened = self.track_accumulated_listen_ms as f32;
             let played_ratio = listened / dur;
             let key = cur.key();
             let meta = self.wave_meta.get(&key).cloned();
@@ -404,6 +435,8 @@ impl SpotikApp {
                 meta.as_ref().and_then(|m| m.features.as_ref()),
                 played_ratio,
                 self.current_track_is_organic,
+                self.config.wave_context.has_filters(),
+                self.config.wave_mode,
                 meta.as_ref().map(|m| m.bucket),
                 meta.as_ref().map(|m| &m.bandit_x),
             );
@@ -559,6 +592,8 @@ impl SpotikApp {
                     &track,
                     meta.as_ref().and_then(|m| m.features.as_ref()),
                     now_liked,
+                    self.config.wave_context.has_filters(),
+                    self.config.wave_mode,
                     meta.as_ref().map(|m| m.bucket),
                     meta.as_ref().map(|m| &m.bandit_x),
                 );
@@ -573,6 +608,7 @@ impl SpotikApp {
                         t.liked = now_liked;
                     }
                 }
+                self.library_gen = self.library_gen.wrapping_add(1);
                 self.config.local_liked_keys = self.local_liked_keys.iter().cloned().collect();
                 self.config_dirty = true;
             }
@@ -582,11 +618,23 @@ impl SpotikApp {
                     &track,
                     meta.as_ref().and_then(|m| m.features.as_ref()),
                     new_liked,
+                    self.config.wave_context.has_filters(),
+                    self.config.wave_mode,
                     meta.as_ref().map(|m| m.bucket),
                     meta.as_ref().map(|m| &m.bandit_x),
                 );
                 self.save_wave_profile();
                 let id_owned = id.clone();
+                if new_liked {
+                    if !self.liked_tracks.iter().any(|t| t.key() == key) {
+                        let mut liked_copy = track.clone();
+                        liked_copy.liked = true;
+                        self.liked_tracks.insert(0, liked_copy);
+                    }
+                } else {
+                    self.liked_tracks.retain(|t| t.key() != key);
+                }
+                self.library_gen = self.library_gen.wrapping_add(1);
                 for list in [
                     &mut self.liked_tracks,
                     &mut self.active_playlist_tracks,
