@@ -101,9 +101,10 @@ impl EmbeddedSpotifyPlayer {
         }
 
         let session = Session::new(session_config, Some(cache.clone()));
-        let credentials = match (cache.credentials(), access_token) {
-            (Some(c), _) => c,
-            (None, Some(token)) => Credentials::with_access_token(token),
+        let credentials = match (access_token, cache.credentials()) {
+            // Explicit fresh OAuth token always overrides any stale cached credentials.
+            (Some(token), _) => Credentials::with_access_token(token),
+            (None, Some(c)) => c,
             (None, None) => {
                 anyhow::bail!("Требуется разовая авторизация аудио-плеера в Настройках.");
             }
