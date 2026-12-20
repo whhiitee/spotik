@@ -176,8 +176,17 @@ impl SpotifyApiClient {
         let mut out = Vec::new();
         let mut offset = 0;
         loop {
-            let path = format!("/playlists/{playlist_id}/tracks?limit=100&offset={offset}");
-            let v = self.request(Method::GET, &path, None).await?;
+            let path = format!("/playlists/{playlist_id}/items?limit=100&offset={offset}");
+            let v = match self.request(Method::GET, &path, None).await {
+                Ok(val) => val,
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("403") {
+                        bail!("Spotify ограничил доступ к этому плейлисту (403 Forbidden в Development Mode для чужих или редакционных плейлистов).");
+                    }
+                    return Err(e);
+                }
+            };
             let Some(items) = v["items"].as_array() else {
                 break;
             };
@@ -185,7 +194,13 @@ impl SpotifyApiClient {
                 break;
             }
             for item in items {
-                if let Some(t) = parse_track(&item["track"]) {
+                // Spotify Web API 2026 returns `item`; fall back to legacy `track`.
+                let media = if item["item"].is_object() {
+                    &item["item"]
+                } else {
+                    &item["track"]
+                };
+                if let Some(t) = parse_track(media) {
                     out.push(t);
                 }
             }
@@ -240,7 +255,8 @@ impl SpotifyApiClient {
 
     pub async fn search(&self, query: &str) -> Result<SearchResults> {
         let encoded = urlencoding_simple(query);
-        let path = format!("/search?q={encoded}&type=track,album,artist,playlist&limit=15");
+        // Spotify Web API Feb 2026 caps search limit at 10 in Development Mode.
+        let path = format!("/search?q={encoded}&type=track,album,artist,playlist&limit=10");
         let v = self.request(Method::GET, &path, None).await?;
 
         let mut res = SearchResults {
@@ -302,7 +318,9 @@ impl SpotifyApiClient {
     }
 
     pub async fn set_track_liked(&self, track_id: &str, liked: bool) -> Result<()> {
-        let path = format!("/me/tracks?ids={track_id}");
+        // Spotify Web API Feb 2026 replaced PUT/DELETE /me/tracks with /me/library?uris=...
+        let uri = urlencoding_simple(&format!("spotify:track:{track_id}"));
+        let path = format!("/me/library?uris={uri}");
         let method = if liked { Method::PUT } else { Method::DELETE };
         self.request(method, &path, None).await?;
         Ok(())
@@ -480,7 +498,10 @@ fn parse_playlist(item: &Value) -> Option<PlaylistSummary> {
             .as_str()
             .unwrap_or("Spotify")
             .to_string(),
-        track_count: item["tracks"]["total"].as_u64().unwrap_or(0) as usize,
+        track_count: item["items"]["total"]
+            .as_u64()
+            .or_else(|| item["tracks"]["total"].as_u64())
+            .unwrap_or(0) as usize,
         cover_url: first_image_url(&item["images"]),
         is_liked_collection: false,
     })
@@ -521,4 +542,36 @@ fn parse_track(item: &Value) -> Option<Track> {
 
 fn urlencoding_simple(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_playlist_total_from_items_or_legacy_tracks() {
+        let modern = json!({
+            "id": "pl1",
+            "name": "My Mix",
+            "owner": { "display_name": "Alice" },
+            "items": { "total": 42 }
+        });
+        assert_eq!(parse_playlist(&modern).unwrap().track_count, 42);
+
+        let legacy = json!({
+            "id": "pl2",
+            "name": "Old Mix",
+            "owner": { "display_name": "Bob" },
+            "tracks": { "total": 17 }
+        });
+        assert_eq!(parse_playlist(&legacy).unwrap().track_count, 17);
+    }
+
+    #[test]
+    fn encodes_library_track_uri_safely() {
+        assert_eq!(
+            urlencoding_simple("spotify:track:0pSBuHjILhNEo55xK1zrRt"),
+            "spotify%3Atrack%3A0pSBuHjILhNEo55xK1zrRt"
+        );
+    }
 }

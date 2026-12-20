@@ -62,6 +62,12 @@ enum AppEvent {
         tracks: Vec<Track>,
     },
     SearchCompleted(SearchResults),
+    SearchFailed(String),
+    LikeToggleFailed {
+        key: String,
+        revert_to: bool,
+        message: String,
+    },
     DevicesLoaded(Vec<SpotifyDevice>),
     RemoteStateUpdated(Box<Option<RemotePlaybackState>>),
     CacheSizeComputed(f64),
@@ -834,7 +840,7 @@ impl SpotikApp {
                 }
                 Err(e) => {
                     let _ = tx.send(AppEvent::Toast {
-                        message: format!("Failed to load playlist: {e}"),
+                        message: format!("Не удалось загрузить плейлист: {}", friendly_spotify_error(&e.to_string())),
                         is_error: true,
                     });
                 }
@@ -865,7 +871,7 @@ impl SpotikApp {
                 }
                 Err(e) => {
                     let _ = tx.send(AppEvent::Toast {
-                        message: format!("Failed to load album: {e}"),
+                        message: format!("Не удалось загрузить альбом: {}", friendly_spotify_error(&e.to_string())),
                         is_error: true,
                     });
                 }
@@ -917,10 +923,10 @@ impl SpotikApp {
                     let _ = tx.send(AppEvent::SearchCompleted(res));
                 }
                 Err(e) => {
-                    let _ = tx.send(AppEvent::Toast {
-                        message: format!("Search error: {e}"),
-                        is_error: true,
-                    });
+                    let _ = tx.send(AppEvent::SearchFailed(format!(
+                        "Ошибка поиска: {}",
+                        friendly_spotify_error(&e.to_string())
+                    )));
                 }
             }
         });
@@ -1338,11 +1344,17 @@ impl SpotikApp {
                 }
                 if let Some(api) = self.spotify_api.clone() {
                     let tx = self.event_tx.clone();
+                    let revert_to = !new_liked;
+                    let key_owned = key.clone();
                     self.rt.spawn(async move {
                         if let Err(e) = api.set_track_liked(&id_owned, new_liked).await {
-                            let _ = tx.send(AppEvent::Toast {
-                                message: format!("Could not update liked track: {e}"),
-                                is_error: true,
+                            let _ = tx.send(AppEvent::LikeToggleFailed {
+                                key: key_owned,
+                                revert_to,
+                                message: format!(
+                                    "Не удалось обновить лайк: {}",
+                                    friendly_spotify_error(&e.to_string())
+                                ),
                             });
                         }
                     });
@@ -1430,6 +1442,29 @@ impl SpotikApp {
                 AppEvent::SearchCompleted(res) => {
                     self.search_loading = false;
                     self.search_results = res;
+                }
+                AppEvent::SearchFailed(msg) => {
+                    self.search_loading = false;
+                    self.show_toast(msg, true);
+                }
+                AppEvent::LikeToggleFailed {
+                    key,
+                    revert_to,
+                    message,
+                } => {
+                    for list in [
+                        &mut self.liked_tracks,
+                        &mut self.active_playlist_tracks,
+                        &mut self.active_album_tracks,
+                        &mut self.queue,
+                    ] {
+                        for t in list.iter_mut() {
+                            if t.key() == key {
+                                t.liked = revert_to;
+                            }
+                        }
+                    }
+                    self.show_toast(message, true);
                 }
                 AppEvent::DevicesLoaded(d) => self.devices = d,
                 AppEvent::RemoteStateUpdated(boxed_state) => {
@@ -1963,7 +1998,7 @@ impl SpotikApp {
 
             egui::ScrollArea::vertical()
                 .id_salt("sidebar_playlists")
-                .max_height((ui.available_height() - 48.0).max(90.0))
+                .max_height((ui.available_height() - 56.0).max(90.0))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let playlists_snapshot = self.playlists.clone();
@@ -2169,6 +2204,8 @@ impl SpotikApp {
             }
         }
 
+        // Restore layout cursor below the full hero card after `ui.put(...)` calls.
+        ui.advance_cursor_after_rect(hero_rect);
         ui.add_space(12.0);
 
         if self.spotify_api.is_none() {
@@ -4731,7 +4768,9 @@ fn playlist_item(ui: &mut Ui, active: bool, name: &str, accent: Color32) -> egui
 }
 
 fn friendly_spotify_error(raw: &str) -> String {
-    if raw.contains("NO_ACTIVE_DEVICE") {
+    if raw.contains("ограничил доступ к этому плейлисту") {
+        raw.to_string()
+    } else if raw.contains("NO_ACTIVE_DEVICE") {
         "Нет активного устройства Spotify. Открой Spotify на ПК или телефоне и нажми иконку устройств."
             .to_string()
     } else if raw.contains("PREMIUM_REQUIRED") {
