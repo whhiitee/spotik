@@ -481,6 +481,7 @@ impl SpotikApp {
         let quality = self.config.audio_quality;
         let volume = self.config.volume;
         let muted = self.config.muted;
+        let client_id = self.config.spotify_client_id.clone();
         let proxy_url = effective_proxy_url(&self.config.proxy_url);
         let cache_dir = self.paths.librespot_cache_dir.clone();
         self.embedded_last_error = None;
@@ -498,7 +499,7 @@ impl SpotikApp {
             match api.current_access_token().await {
                 Ok(token) => {
                     match EmbeddedSpotifyPlayer::connect(
-                        token, quality, volume, muted, proxy_url, cache_dir, ls_tx,
+                        client_id, token, quality, volume, muted, proxy_url, cache_dir, ls_tx,
                     )
                     .await
                     {

@@ -51,6 +51,7 @@ impl EmbeddedSpotifyPlayer {
     /// Connects to Spotify's streaming servers, caches credentials on disk, and registers
     /// **"Spotik"** as a Spotify Connect device via `Spirc` (visible in official Spotify app).
     pub async fn connect(
+        client_id: String,
         access_token: String,
         quality: AudioQuality,
         volume: f32,
@@ -79,6 +80,11 @@ impl EmbeddedSpotifyPlayer {
             ap_port: Some(443),
             ..Default::default()
         };
+        // Must match the Client ID that minted the OAuth access token, otherwise login5
+        // rejects the token with `INVALID_CREDENTIALS`.
+        if !client_id.trim().is_empty() {
+            session_config.client_id = client_id.trim().to_string();
+        }
         let mut proxy_relay = None;
         if let Some(proxy_str) = proxy_url.filter(|s| !s.trim().is_empty()) {
             let trimmed = proxy_str.trim();
