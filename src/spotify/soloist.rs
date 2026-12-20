@@ -12,6 +12,20 @@ use crate::models::RepeatMode;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Official Spotify CDN direct download URL for Windows x86_64 Soloist archive.
+pub const SOLOIST_WIN_ZIP_URL: &str =
+    "https://soloist-builds.spotifycdn.com/soloist_release_windows_x86_64.zip";
+
+#[derive(Debug, Clone)]
+pub enum SoloistInstallProgress {
+    Connecting,
+    Downloading {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Extracting,
+}
+
 #[derive(Debug, Clone)]
 pub enum SoloistEvent {
     Ready {
@@ -198,6 +212,57 @@ impl SoloistEngine {
         std::fs::copy(src, &dest)
             .with_context(|| format!("Не удалось скопировать {} в {}", src.display(), dest.display()))?;
         Ok(dest)
+    }
+
+    /// Downloads the official Windows x86_64 Soloist archive from Spotify's CDN (honoring proxy),
+    /// extracts `soloist.exe` into `data_dir`, and cleans up the temporary archive.
+    pub async fn download_and_install(
+        configured_proxy: &str,
+        data_dir: PathBuf,
+        progress_tx: mpsc::UnboundedSender<SoloistInstallProgress>,
+    ) -> Result<PathBuf> {
+        let _ = progress_tx.send(SoloistInstallProgress::Connecting);
+        let client = crate::updater::build_http_client(configured_proxy, 300);
+
+        let mut resp = client
+            .get(SOLOIST_WIN_ZIP_URL)
+            .header("User-Agent", format!("Spotik/{}", crate::updater::APP_VERSION))
+            .send()
+            .await
+            .context("Не удалось скачать Soloist с CDN Spotify")?
+            .error_for_status()?;
+
+        let total = resp.content_length();
+        let mut bytes = Vec::with_capacity(total.unwrap_or(2 * 1024 * 1024) as usize);
+        let mut downloaded: u64 = 0;
+
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .context("Загрузка Soloist прервана")?
+        {
+            bytes.extend_from_slice(&chunk);
+            downloaded += chunk.len() as u64;
+            let _ = progress_tx.send(SoloistInstallProgress::Downloading { downloaded, total });
+        }
+
+        if bytes.is_empty() {
+            bail!("Скачанный архив Soloist пуст.");
+        }
+
+        let _ = progress_tx.send(SoloistInstallProgress::Extracting);
+        let zip_path = std::env::temp_dir().join("spotik_soloist_download.zip");
+        tokio::fs::write(&zip_path, &bytes).await?;
+
+        let zip_clone = zip_path.clone();
+        let installed = tokio::task::spawn_blocking(move || {
+            let res = SoloistEngine::install_from_path(&zip_clone, &data_dir);
+            let _ = std::fs::remove_file(&zip_clone);
+            res
+        })
+        .await??;
+
+        Ok(installed)
     }
 
     /// Spawns `soloist.exe` with `--ws` enabled and connects to its local WebSocket server.

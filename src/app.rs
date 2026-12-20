@@ -25,7 +25,7 @@ use crate::models::{
 use crate::smtc::{MediaKeyCommand, SmtcBridge};
 use crate::spotify::api::{RemotePlaybackState, SpotifyApiClient};
 use crate::spotify::auth::{login_pkce, redirect_uri};
-use crate::spotify::soloist::{SoloistEngine, SoloistEvent};
+use crate::spotify::soloist::{SoloistEngine, SoloistEvent, SoloistInstallProgress};
 #[cfg(feature = "librespot")]
 use crate::spotify::auth::login_pkce_librespot;
 #[cfg(feature = "librespot")]
@@ -82,6 +82,8 @@ enum AppEvent {
     SoloistReady(SoloistEngine),
     SoloistEvent(SoloistEvent),
     SoloistFailed(String),
+    SoloistInstallProgress(SoloistInstallProgress),
+    SoloistInstalled(Result<PathBuf, String>),
     #[cfg(feature = "librespot")]
     LibrespotReady(EmbeddedSpotifyPlayer),
     #[cfg(feature = "librespot")]
@@ -119,6 +121,8 @@ pub struct SpotikApp {
     soloist_active: bool,
     soloist_api_key_input: String,
     soloist_last_error: Option<String>,
+    soloist_installing: bool,
+    soloist_install_progress: Option<SoloistInstallProgress>,
     #[cfg(feature = "librespot")]
     embedded_spotify: Option<EmbeddedSpotifyPlayer>,
     #[cfg(feature = "librespot")]
@@ -220,6 +224,8 @@ impl SpotikApp {
             soloist_active: false,
             soloist_api_key_input: load_soloist_key_secure().unwrap_or_default(),
             soloist_last_error: None,
+            soloist_installing: false,
+            soloist_install_progress: None,
             #[cfg(feature = "librespot")]
             embedded_spotify: None,
             #[cfg(feature = "librespot")]
@@ -494,6 +500,33 @@ impl SpotikApp {
         }
         self.soloist_starting = false;
         self.soloist_active = false;
+    }
+
+    fn start_soloist_download(&mut self) {
+        if self.soloist_installing {
+            return;
+        }
+        self.soloist_installing = true;
+        self.soloist_install_progress = Some(SoloistInstallProgress::Connecting);
+        self.soloist_last_error = None;
+        let proxy = self.config.proxy_url.clone();
+        let data_dir = self.paths.soloist_data_dir.clone();
+        let tx = self.event_tx.clone();
+        let (prog_tx, mut prog_rx) = mpsc::unbounded_channel();
+
+        let fwd_tx = self.event_tx.clone();
+        self.rt.spawn(async move {
+            while let Some(p) = prog_rx.recv().await {
+                let _ = fwd_tx.send(AppEvent::SoloistInstallProgress(p));
+            }
+        });
+
+        self.rt.spawn(async move {
+            let res = SoloistEngine::download_and_install(&proxy, data_dir, prog_tx)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(AppEvent::SoloistInstalled(res));
+        });
     }
 
     fn pick_and_install_soloist(&mut self) {
@@ -1464,6 +1497,28 @@ impl SpotikApp {
                     self.soloist_starting = false;
                     self.soloist_last_error = Some(err.clone());
                     self.show_toast(format!("Soloist: {err}"), true);
+                }
+                AppEvent::SoloistInstallProgress(p) => {
+                    self.soloist_install_progress = Some(p);
+                }
+                AppEvent::SoloistInstalled(res) => {
+                    self.soloist_installing = false;
+                    self.soloist_install_progress = None;
+                    match res {
+                        Ok(installed) => {
+                            self.config.soloist_path = installed.to_string_lossy().to_string();
+                            self.config_dirty = true;
+                            self.soloist_last_error = None;
+                            self.show_toast("Spotify Soloist скачан и установлен!", false);
+                            if !self.soloist_api_key_input.trim().is_empty() {
+                                self.start_soloist();
+                            }
+                        }
+                        Err(err) => {
+                            self.soloist_last_error = Some(err.clone());
+                            self.show_toast(format!("Ошибка загрузки Soloist: {err}"), true);
+                        }
+                    }
                 }
                 AppEvent::SoloistEvent(ev) => match ev {
                     SoloistEvent::Ready { .. } => {}
@@ -2698,6 +2753,14 @@ impl SpotikApp {
                         );
                     });
                     ui.add_space(6.0);
+                    if self.soloist_installing {
+                        draw_soloist_install_progress(
+                            ui,
+                            self.soloist_install_progress.as_ref(),
+                            self.accent,
+                        );
+                        ui.add_space(6.0);
+                    }
                     ui.horizontal(|ui| {
                         if self.soloist.is_some() {
                             if ui.button("Остановить Soloist").clicked() {
@@ -2705,7 +2768,7 @@ impl SpotikApp {
                             }
                         } else if ui
                             .add_enabled(
-                                !self.soloist_starting,
+                                !self.soloist_starting && !self.soloist_installing,
                                 egui::Button::new(
                                     RichText::new("Запустить Soloist")
                                         .color(Color32::BLACK)
@@ -2717,8 +2780,21 @@ impl SpotikApp {
                         {
                             self.start_soloist();
                         }
-                        if ui.button("Скачать Soloist / ключ").clicked() {
-                            let _ = open::that("https://developer.spotify.com/");
+                        if ui
+                            .add_enabled(
+                                !self.soloist_installing,
+                                egui::Button::new(if self.soloist_installing {
+                                    "Скачивание…"
+                                } else {
+                                    "Скачать и установить soloist.exe"
+                                }),
+                            )
+                            .clicked()
+                        {
+                            self.start_soloist_download();
+                        }
+                        if ui.button("Создать API Key").clicked() {
+                            let _ = open::that("https://developer.spotify.com/dashboard");
                         }
                     });
                 });
@@ -3704,18 +3780,42 @@ impl SpotikApp {
                                     );
                                     ui.add_space(4.0);
                                     ui.horizontal(|ui| {
-                                        if ui.button("Открыть сайт Spotify Developers").clicked() {
-                                            let _ = open::that("https://developer.spotify.com/");
+                                        if ui
+                                            .add_enabled(
+                                                !self.soloist_installing && !soloist_bin_found,
+                                                egui::Button::new(
+                                                    RichText::new(if soloist_bin_found {
+                                                        "soloist.exe установлен"
+                                                    } else if self.soloist_installing {
+                                                        "Скачивание…"
+                                                    } else {
+                                                        "Скачать soloist.exe (1 клик)"
+                                                    })
+                                                    .color(Color32::BLACK)
+                                                    .strong(),
+                                                )
+                                                .fill(self.accent),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.start_soloist_download();
                                         }
-                                        if ui.button("Документация Soloist").clicked() {
+                                        if ui.button("Создать API Key").clicked() {
+                                            let _ = open::that("https://developer.spotify.com/dashboard");
+                                        }
+                                        if ui.button("Документация").clicked() {
                                             let _ = open::that(
                                                 "https://developer.spotify.com/documentation/soloist",
                                             );
                                         }
-                                        if ui.button("Открыть папку данных").clicked() {
-                                            let _ = open::that(&self.paths.soloist_data_dir);
-                                        }
                                     });
+                                    if self.soloist_installing {
+                                        draw_soloist_install_progress(
+                                            ui,
+                                            self.soloist_install_progress.as_ref(),
+                                            self.accent,
+                                        );
+                                    }
                                     let bin_hint = if soloist_bin_found {
                                         "soloist.exe найден автоматически!"
                                     } else {
@@ -4126,7 +4226,7 @@ impl eframe::App for SpotikApp {
         }
 
         // Smart repaint scheduling for near-0% idle CPU on Windows 11.
-        if self.update_downloading {
+        if self.update_downloading || self.soloist_installing {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else if self.is_playing {
             let interval = if self.config.show_visualizer && !self.using_remote_spotify {
@@ -4204,6 +4304,54 @@ fn friendly_spotify_error(raw: &str) -> String {
         "Сессия Spotify истекла. Войди заново в разделе «Настройки».".to_string()
     } else {
         raw.to_string()
+    }
+}
+
+fn draw_soloist_install_progress(
+    ui: &mut Ui,
+    progress: Option<&SoloistInstallProgress>,
+    accent: Color32,
+) {
+    let (label, frac) = match progress {
+        Some(SoloistInstallProgress::Connecting) | None => {
+            ("Подключение к CDN Spotify…".to_string(), None)
+        }
+        Some(SoloistInstallProgress::Downloading { downloaded, total }) => {
+            let dl_mb = *downloaded as f64 / (1024.0 * 1024.0);
+            if let Some(tot) = total.filter(|v| *v > 0) {
+                let tot_mb = tot as f64 / (1024.0 * 1024.0);
+                let f = (*downloaded as f32 / tot as f32).clamp(0.0, 1.0);
+                (
+                    format!("Скачивание Soloist: {dl_mb:.1} / {tot_mb:.1} МБ ({:.0}%)", f * 100.0),
+                    Some(f),
+                )
+            } else {
+                (format!("Скачивание Soloist: {dl_mb:.1} МБ…"), None)
+            }
+        }
+        Some(SoloistInstallProgress::Extracting) => {
+            ("Распаковка soloist.exe…".to_string(), Some(1.0))
+        }
+    };
+    ui.label(RichText::new(label).size(11.5).color(PALETTE.text_secondary));
+    let bar_w = (ui.available_width() - 8.0).clamp(160.0, 440.0);
+    let (bar_rect, _) = ui.allocate_exact_size(vec2(bar_w, 5.0), Sense::hover());
+    ui.painter().rect_filled(bar_rect, 2.5, PALETTE.bg_hover);
+    match frac {
+        Some(f) => {
+            let fill = Rect::from_min_max(
+                bar_rect.min,
+                pos2(bar_rect.left() + bar_rect.width() * f, bar_rect.bottom()),
+            );
+            ui.painter().rect_filled(fill, 2.5, accent);
+        }
+        None => {
+            let t = ui.ctx().input(|i| i.time) as f32;
+            let w = bar_rect.width() * 0.28;
+            let x0 = bar_rect.left() + (bar_rect.width() - w) * (t * 1.1).fract();
+            let fill = Rect::from_min_size(pos2(x0, bar_rect.top()), vec2(w, bar_rect.height()));
+            ui.painter().rect_filled(fill, 2.5, accent);
+        }
     }
 }
 
