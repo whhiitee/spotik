@@ -39,13 +39,15 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 SetupIconFile=..\assets\spotik.ico
 
-; Branded modern Windows 11 wizard appearance
-WizardStyle=modern
+; Branded modern Windows 11 dark wizard appearance
+WizardStyle=modern dark
 WizardSizePercent=112
 WizardImageFile=wizard_banner.bmp,wizard_banner_2x.bmp
-WizardSmallImageFile=wizard_small.bmp,wizard_small_2x.bmp
+WizardSmallImageFile=wizard_small.png
 WizardImageStretch=yes
 DisableWelcomePage=no
+DisableDirPage=auto
+DirExistsWarning=no
 DisableProgramGroupPage=yes
 DisableReadyPage=no
 LanguageDetectionMethod=uilanguage
